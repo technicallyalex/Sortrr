@@ -29,8 +29,12 @@ Sortrr identifies movies and TV episodes and organizes them for Plex, Jellyfin, 
 1. Extract the Windows ZIP and open **Sortrr.exe**. Keep the `_internal` folder beside it.
 2. In **Source**, choose a media folder and click **Scan files**.
 3. In **Review files**, check matches and resolve uncertain results.
-4. In **Organize**, choose copy or move and a media server preset. Preview the plan before applying it.
+4. In **Organize**, choose **Copy to a library folder** and a media server preset. Preview the destination paths and file count before applying the plan. Copy keeps the original files.
 5. Point your media server at the resulting **Movies** and **TV Shows** folders as separate libraries.
+
+### Undo a change
+
+In **Organize → File tools**, use **Undo last operation** to reverse the most recent operation. To restore an individual file, open **Change history**, search by filename or path, and select **Restore original**.
 
 ## Screenshots
 

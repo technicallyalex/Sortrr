@@ -37,6 +37,7 @@ ApplicationWindow {
     property string rejectMode: "leave"
     readonly property int rejectCount: rejectMode === "leave" ? 0 : s.rejected
     readonly property int planCount: scopeCount + rejectCount
+    readonly property int hiddenReadyCount: scope === "all" ? Math.max(0, s.ready - s.visibleReady) : 0
     readonly property int scopeCount: scope === "none" ? 0 : scope === "selected" ? s.selectedReady : scope === "visible" ? s.visibleReady : s.ready
     property var operation: ({})
     property var cleanupChecks: ({})
@@ -429,7 +430,9 @@ ApplicationWindow {
                                         ScopeOption {
                                             objectName: "allReadyOption"
                                             text: "All ready files (" + s.ready + ")"
-                                            detail: "Includes ready matches hidden by Review filters."
+                                            detail: s.ready > s.visibleReady
+                                                ? (s.ready - s.visibleReady) + " hidden by Review filters."
+                                                : "Includes all ready matches."
                                             ButtonGroup.group: scopeGroup
                                             checked: window.scope === "all"; enabled: !s.busy
                                             onClicked: window.scope = "all"
@@ -590,7 +593,13 @@ ApplicationWindow {
                 }
                 ActionButton {
                     objectName: "previewPlanButton"
-                    text: window.planCount > 0 ? "Preview " + window.planCount + (window.planCount === 1 ? " file" : " files") : "Preview plan"
+                    Accessible.description: window.hiddenReadyCount > 0
+                        ? "Includes " + window.hiddenReadyCount + " hidden by Review filters." : ""
+                    text: {
+                        if (window.planCount <= 0) return "Preview plan"
+                        const label = "Preview " + window.planCount + (window.planCount === 1 ? " file" : " files")
+                        return window.hiddenReadyCount > 0 ? label + " (" + window.hiddenReadyCount + " hidden)" : label
+                    }
                     primary: true; visible: window.step === 2
                     enabled: !s.busy && window.planCount > 0
                         && (!window.scopeCount || s.inPlace || !!destinationField.text.trim())

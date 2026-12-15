@@ -2,9 +2,9 @@
 
 Sortrr identifies movies and TV episodes and organizes them for Plex, Jellyfin, and Emby. It runs locally on Windows.
 
-> **Release Candidate 4.** Sortrr is still in testing. Use a small set of test files or a backed-up library before moving, renaming, or cleaning up media.
+> **Release Candidate 6.** Sortrr is still in testing. Use a small set of test files or a backed-up library before moving, renaming, or cleaning up media.
 
-[Download the Windows release](https://github.com/technicallyalex/Sortrr/releases/tag/v1.0.0-rc.4)
+[Download the Windows release](https://github.com/technicallyalex/Sortrr/releases/tag/v1.0.0-rc.6)
 
 ## Features
 

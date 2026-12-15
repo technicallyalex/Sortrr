@@ -1,19 +1,18 @@
 # Release Candidate 6 - Windows startup fix
 
-**Sortrr is still in testing.** Use a small set of test files or a backed-up library before moving, renaming, or cleaning up media.
+**Sortrr is still in testing.** Use test files or a backed-up library before moving, renaming, or cleaning up media.
 
 ## Fixed
 
-- Fixed a startup crash reporting `FileNotFoundError: Tcl data directory ..._tcl_data not found`, which could occur after updating or downloading a fresh copy.
-- Removed an unused Tcl/Tk dependency left over from the previous interface. The Qt app no longer loads the Tcl startup hook.
-- Added a startup regression test and build checks to prevent this dependency from returning.
+- Fixed the startup crash reporting `FileNotFoundError: Tcl data directory ..._tcl_data not found` after updating or downloading Sortrr.
+- Removed the unused Tcl/Tk dependency from the Qt app and added regression tests and packaging checks to prevent it returning.
 
 ## Updating
 
-If Sortrr opens, use **Settings → Check for updates**. If the error prevents it from opening, download the Windows ZIP and extract the entire folder, then launch **Sortrr.exe**. Keep `_internal` beside the EXE. Quit any existing tray instance before launching a different copy.
+Use **Settings → Check for updates** if Sortrr opens. If it will not open, download and fully extract the Windows ZIP, keeping `_internal` beside **Sortrr.exe**. Quit any existing tray instance before launching a different copy.
 
-Python and Tcl/Tk do not need to be installed separately. Existing settings and saved matches are preserved.
+No separate Python or Tcl/Tk installation is needed. Existing settings and saved matches are preserved.
 
 ## Validation
 
-168 automated tests passed. Additional checks covered startup without Tcl/Tk, tray launch and restore, review/organize workflows, and installer success and rollback.
+168 automated tests passed, plus packaged startup/tray, review/organize, and installer success/rollback checks.

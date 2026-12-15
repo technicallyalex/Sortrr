@@ -22,6 +22,21 @@ def checked_output_path(path):
         raise SystemExit(f"Build output must remain inside {ROOT}: {path}")
 
 
+def verify_qt_runtime(package):
+    """Reject legacy GUI hooks that execute before Sortrr's Qt launcher."""
+    from PyInstaller.archive.readers import CArchiveReader
+    archive = CArchiveReader(str(package / "Sortrr.exe"))
+    hooks = [name for name in archive.toc if "tkinter" in name.casefold()]
+    modules = archive.open_embedded_archive("PYZ.pyz").toc
+    legacy = [name for name in modules
+              if name.split(".")[0] in {"tkinter", "_tkinter", "legacy_ui", "legacy_previews"}]
+    leftovers = [path for path in (package / "_internal").rglob("*")
+                 if path.name in {"_tcl_data", "_tk_data"} or path.name.startswith("_tkinter")]
+    if hooks or legacy or leftovers:
+        raise SystemExit(f"Unexpected Tcl/Tk dependency in Qt package: {hooks + legacy + [str(p) for p in leftovers]}")
+    print("Verified Qt-only package: no legacy Tk modules or Tcl startup hooks.")
+
+
 def build(dist):
     package = dist / "Sortrr"
     if os.name != "nt" or platform.machine().lower() not in {"amd64", "x86_64"} or sys.maxsize <= 2**32:
@@ -44,6 +59,8 @@ def build(dist):
         "--distpath", str(dist), "--workpath", str(BUILD / "work"),
         "--specpath", str(BUILD), "--hidden-import", "PySide6.QtQuick",
         "--additional-hooks-dir", str(ROOT / "packaging" / "hooks"),
+        "--exclude-module", "tkinter", "--exclude-module", "_tkinter",
+        "--exclude-module", "legacy_ui", "--exclude-module", "legacy_previews",
         "--add-data", f"{ROOT / 'ui'}:ui",
         "--add-data", f"{ROOT / 'packaging' / 'install_update.ps1'}:packaging",
     ]
@@ -57,6 +74,7 @@ def build(dist):
     env["PYINSTALLER_CONFIG_DIR"] = str(BUILD / "cache")
     subprocess.run([*command, str(ROOT / "Start-Sortrr.pyw")], cwd=ROOT, env=env, check=True)
 
+    verify_qt_runtime(package)
     (package / "version.json").write_text(json.dumps({"version": VERSION}), encoding="utf-8")
     licenses = package / "licenses"
     licenses.mkdir(exist_ok=True)

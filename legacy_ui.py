@@ -3,7 +3,8 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from previews import PreviewManager, VideoPreview, HoverScrubber
+from previews import PreviewManager
+from legacy_previews import VideoPreview, HoverScrubber
 from core import DATA, VIDEO, Catalog, History, DatabaseSetupRequired, identify_batch, parse, destination, organize, undo, Media, SortOptions, MOVIE_LAYOUTS, SHOW_LAYOUTS, VIEW_SORT_FIELDS, sorted_media_indices, LAYOUT_PRESETS, ID_STYLES, preset_name, plan_renames, plan_cleanup, cleanup_empty_folders, apply_cleanup, sort_and_finish, unresolved_media, resolve_manually, entry_info_text
 
 class App(tk.Tk):

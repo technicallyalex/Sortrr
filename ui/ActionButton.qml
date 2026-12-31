@@ -33,7 +33,7 @@ Button {
              : control.subtle ? "transparent" : Theme.surface
         border.width: control.visualFocus ? 2 : control.primary || control.subtle || control.selected ? 0 : 1
         border.color: control.visualFocus ? (control.primary ? Theme.accentForeground : Theme.focus) : Theme.line
-        Behavior on color { enabled: !control.subtle; ColorAnimation { duration: 100 } }
+        Behavior on color { enabled: controller.motionEnabled && !control.subtle; ColorAnimation { duration: 100 } }
     }
     ToolTip.visible: hovered && text.length > 0 && width < label.implicitWidth + 18
     ToolTip.text: text

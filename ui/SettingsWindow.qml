@@ -18,6 +18,7 @@ ApplicationWindow {
     font.family: "Segoe UI"
 
     required property var backend
+    readonly property var mcp: backend.mcpAccess.info
     readonly property var startup: backend.startupInfo
     readonly property var watch: backend.watchInfo
     readonly property var cache: backend.cacheInfo
@@ -187,6 +188,25 @@ ApplicationWindow {
             }
 
             SettingCard {
+                implicitHeight: moveContent.implicitHeight + 32
+                ColumnLayout {
+                    id: moveContent
+                    anchors.fill: parent; anchors.margins: 16; spacing: 6
+                    SettingTitle { text: "File moves" }
+                    ChoiceCheck {
+                        objectName: "skipMoveChecksumsOption"
+                        text: "Skip checksums for same-drive moves"
+                        checked: settings.backend.state.skipMoveChecksums
+                        enabled: !settings.backend.state.busy
+                        onToggled: settings.backend.setSkipMoveChecksums(checked)
+                    }
+                    SettingDetail {
+                        text: "Speeds up moves on one drive or network share. Restore checks the file ID, size and modified time. Edits that preserve these details may go undetected."
+                    }
+                }
+            }
+
+            SettingCard {
                 implicitHeight: databaseRow.implicitHeight + 32
                 RowLayout {
                     id: databaseRow
@@ -214,6 +234,37 @@ ApplicationWindow {
                             settings.close()
                             settings.databaseRequested()
                         }
+                    }
+                }
+            }
+
+            SettingCard {
+                implicitHeight: accessContent.implicitHeight + 32
+                ColumnLayout {
+                    id: accessContent
+                    anchors.fill: parent; anchors.margins: 16; spacing: 6
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Rectangle {
+                            width: 9; height: 9; radius: 5
+                            color: settings.mcp.enabled ? Theme.success : Theme.quiet
+                        }
+                        SettingTitle { text: "MCP access" }
+                        ChoiceCheck {
+                            objectName: "mcpAccessOption"
+                            text: settings.mcp.enabled ? "Enabled" : "Disabled"
+                            checked: settings.mcp.enabled
+                            onToggled: settings.backend.mcpAccess.setEnabled(checked)
+                        }
+                    }
+                    SettingDetail {
+                        text: "Local assistants can view media and control Sortrr. Apply file changes in Sortrr."
+                        font.pixelSize: 12
+                    }
+                    SettingDetail {
+                        visible: !!settings.mcp.message || !!settings.mcp.lastTool
+                        text: settings.mcp.message || "Last tool: " + settings.mcp.lastTool
+                        textFormat: Text.PlainText; font.pixelSize: 12
                     }
                 }
             }
@@ -417,7 +468,7 @@ ApplicationWindow {
                         SettingTitle { text: "Cache storage" }
                         Label {
                             objectName: "cacheSizeText"
-                            text: settings.cache.measuring ? "CalculatingÃ¢â‚¬Â¦" : settings.cache.size
+                            text: settings.cache.measuring ? "Calculating…" : settings.cache.size
                             color: Theme.ink; font.pixelSize: 16; font.weight: Font.DemiBold
                         }
                         ActionButton {
@@ -453,8 +504,9 @@ ApplicationWindow {
                             }
                         }
                     }
+                    TaskProgress { Layout.fillWidth: true; visible: settings.cache.moving }
                     SettingDetail {
-                        visible: !!settings.cache.message
+                        visible: !!settings.cache.message && !settings.cache.moving
                         text: settings.cache.message
                         color: settings.cache.message.startsWith("Could not") ? Theme.warning : Theme.muted
                     }

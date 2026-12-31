@@ -47,6 +47,17 @@ class RejectTests(unittest.TestCase):
         self.assertEqual(core.undo(journal), 1)
         self.assertEqual(self.file.read_bytes(), b'rejected media')
 
+    def test_fast_reject_falls_back_to_verified_copy_across_volumes(self):
+        with patch.object(core, 'move_no_replace', side_effect=OSError(errno.EXDEV, 'Different drive')):
+            result, journal = core.dispose_rejects(
+                [(self.media, self.file, self.target)], self.source, self.destination, Mock(),
+                skip_move_checksums=True,
+            )
+        self.assertEqual(result[0][2], '')
+        self.assertIn('sha256', core.read_file_changes(journal)[0].record)
+        self.assertEqual(core.undo(journal), 1)
+        self.assertEqual(self.file.read_bytes(), b'rejected media')
+
     def test_folder_collision_keeps_both_files(self):
         self.target.parent.mkdir(parents=True)
         self.target.write_bytes(b'existing file')

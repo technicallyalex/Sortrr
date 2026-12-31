@@ -53,28 +53,21 @@ def build(dist):
     if tools[0].parent != tools[1].parent or not all((ffmpeg_root / name).is_file() for name in ("LICENSE", "README.txt")):
         raise SystemExit("Build with FFmpeg and ffprobe from the same Windows distribution, with its LICENSE and README.txt.")
     BUILD.mkdir(parents=True, exist_ok=True)
-    command = [
-        sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed",
-        "--name", "Sortrr", "--icon", str(ROOT / "ui" / "assets" / "sortrr.ico"),
-        "--distpath", str(dist), "--workpath", str(BUILD / "work"),
-        "--specpath", str(BUILD), "--hidden-import", "PySide6.QtQuick",
-        "--additional-hooks-dir", str(ROOT / "packaging" / "hooks"),
-        "--exclude-module", "tkinter", "--exclude-module", "_tkinter",
-        "--exclude-module", "legacy_ui", "--exclude-module", "legacy_previews",
-        "--add-data", f"{ROOT / 'ui'}:ui",
-        "--add-data", f"{ROOT / 'packaging' / 'install_update.ps1'}:packaging",
-    ]
-    for tool in tools:
-        command.extend(("--add-data", f"{tool}:tools"))
+    command = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
+               "--distpath", str(dist), "--workpath", str(BUILD / "work"),
+               str(ROOT / "packaging" / "Sortrr.spec")]
     # Keep unrelated programs on the build machine's PATH out of Windows DLL discovery.
     windows = Path(os.environ["SYSTEMROOT"])
     env = {name: value for name, value in os.environ.items()
            if not name.upper().startswith(("PYTHON", "QT_", "QML"))}
     env["PATH"] = os.pathsep.join(map(str, (Path(sys.base_prefix), windows / "System32", windows)))
+    env["SORTRR_BUILD_TOOLS"] = json.dumps([str(tool) for tool in tools])
     env["PYINSTALLER_CONFIG_DIR"] = str(BUILD / "cache")
     subprocess.run([*command, str(ROOT / "Start-Sortrr.pyw")], cwd=ROOT, env=env, check=True)
 
     verify_qt_runtime(package)
+    if not (package / "_internal" / "SortrrMCP.exe").is_file():
+        raise SystemExit("Missing MCP bridge.")
     (package / "version.json").write_text(json.dumps({"version": VERSION}), encoding="utf-8")
     licenses = package / "licenses"
     licenses.mkdir(exist_ok=True)
@@ -95,13 +88,22 @@ def build(dist):
         "PyInstaller bootloader exception: https://pyinstaller.org/en/stable/license.html\n",
         encoding="utf-8",
     )
+    guide = package / "docs"
+    guide.mkdir(exist_ok=True)
+    shutil.copyfile(ROOT / "docs" / "mcp.md", guide / "mcp.md")
+    quick_start = (ROOT / "README.md").read_text(encoding="utf-8").split("## Quick start", 1)[1]
+    quick_start = quick_start.split("## RC7 screenshots", 1)[0].replace("**", "").replace("### ", "")
     (package / "Read me.txt").write_text(
         f"Sortrr {VERSION} for 64-bit Windows\n\n"
         "Release candidate: still in testing. Try test files or a backed-up library first.\n\n"
         "Extract the entire ZIP. Open Sortrr.exe and keep the _internal folder beside it.\n"
         "Python, Qt, FFmpeg and ffprobe are bundled.\n"
         "Settings, match history and logs are stored under %LOCALAPPDATA%\\Sortrr.\n"
-        "See licenses for third-party notices.\n",
+        "For local MCP clients, enable Settings > MCP access and use _internal\\SortrrMCP.exe over stdio.\n"
+        "See docs/mcp.md for setup and licenses for third-party notices.\n\n"
+        "For movie lookups, select Connect TMDb on Source and save your TMDb API Read Access Token.\n"
+        "TV episode lookups use TVmaze. Both lookups need internet access.\n\n"
+        "Quick start\n" + quick_start.strip() + "\n",
         encoding="utf-8",
     )
     archive = dist / "Sortrr-Windows-x64.zip"

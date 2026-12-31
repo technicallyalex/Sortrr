@@ -53,7 +53,8 @@ ColumnLayout {
             RowLayout {
                 Layout.fillWidth: true
                 BusyIndicator {
-                    running: s.scanning
+                    running: controller.motionEnabled && s.scanning
+                    visible: running
                     Layout.preferredWidth: 22; Layout.preferredHeight: 22
                 }
                 Label {
@@ -75,16 +76,16 @@ ColumnLayout {
                 objectName: "scanProgressBar"
                 Layout.fillWidth: true
                 from: 0; to: Math.max(1,s.scanTotal); value: s.scanCompleted
-                indeterminate: s.scanPhase === "discovering"
+                indeterminate: controller.motionEnabled && s.scanPhase === "discovering"
                 background: Rectangle { implicitHeight: 5; color: Theme.raised; radius: 3 }
                 contentItem: Item {
                     implicitHeight: 5
                     Rectangle {
                         id: progressFill
-                        width: parent.width * (s.scanPhase === "discovering" ? .3 : s.scanCompleted / Math.max(1,s.scanTotal))
-                        height: parent.height; radius: 3; color: Theme.accent
+                        width: parent.width * (s.scanPhase === "discovering" ? (controller.motionEnabled ? .3 : 1) : s.scanCompleted / Math.max(1,s.scanTotal))
+                        height: parent.height; radius: 3; color: Theme.progressFill
                         SequentialAnimation on opacity {
-                            running: s.scanning && s.scanPhase === "discovering"; loops: Animation.Infinite
+                            running: controller.motionEnabled && s.scanning && s.scanPhase === "discovering"; loops: Animation.Infinite
                             onStopped: progressFill.opacity = 1
                             NumberAnimation { from: .35; to: 1; duration: 650 }
                             NumberAnimation { from: 1; to: .35; duration: 650 }
@@ -180,7 +181,7 @@ ColumnLayout {
         ActionButton { text: "Deselect"; subtle: true; onClicked: review.backend.selectVisible(false) }
     }
     Card {
-        Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 145; clip: true
+        Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 70; clip: true
         ColumnLayout {
             anchors.fill: parent; spacing: 0
             RowLayout {
@@ -216,6 +217,7 @@ ColumnLayout {
                     required property string runtimeStatus
                     required property string runtimeLabel
                     property bool pooled: false
+                    readonly property bool downloading: statusText.startsWith("Download")
                     width: library.width - 12; height: 74
                     Component.onCompleted: review.backend.requestThumbnail(uid)
                     onUidChanged: if (!pooled) review.backend.requestThumbnail(uid)
@@ -227,7 +229,7 @@ ColumnLayout {
                     TapHandler { onDoubleTapped: review.backend.openWizard(itemRow.uid) }
                     RowLayout {
                         anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 6; spacing: 10
-                        ChoiceCheck { checked: itemRow.isSelected; onToggled: review.backend.select(itemRow.uid, checked); Accessible.name: "Select " + itemRow.fileName }
+                        ChoiceCheck { enabled: !itemRow.downloading; checked: itemRow.isSelected; onToggled: review.backend.select(itemRow.uid, checked); Accessible.name: "Select " + itemRow.fileName }
                         Rectangle {
                             id: thumb
                             Layout.preferredWidth: 89; Layout.preferredHeight: 50; radius: 6; color: Theme.raised; clip: true
@@ -267,7 +269,7 @@ ColumnLayout {
                             }
                         }
                         Label {
-                            Layout.preferredWidth: 87; text: [itemRow.episodeText || itemRow.mediaKind, itemRow.releaseYear].filter(x => x).join(" / ")
+                            Layout.preferredWidth: 125; text: [itemRow.episodeText || itemRow.mediaKind, itemRow.releaseYear].filter(x => x).join(" / ")
                             color: review.host.muted; font.pixelSize: 11; elide: Text.ElideRight
                         }
                         ColumnLayout {
@@ -279,7 +281,7 @@ ColumnLayout {
                                     anchors.fill: parent; anchors.leftMargin: 6; anchors.rightMargin: 6; spacing: 4
                                     BusyIndicator {
                                         objectName: "itemScanSpinner"
-                                        visible: itemRow.scanPhase === "identifying"
+                                        visible: controller.motionEnabled && itemRow.scanPhase === "identifying"
                                         running: visible && !itemRow.pooled
                                         Layout.preferredWidth: 17; Layout.preferredHeight: 17
                                     }
@@ -304,15 +306,15 @@ ColumnLayout {
                             }
                         }
                         ActionButton {
-                            text: itemRow.statusText === "Rejected" ? "View reject"
+                            text: itemRow.downloading ? "Waiting" : itemRow.statusText === "Rejected" ? "View reject"
                                   : itemRow.statusTone === "good" || itemRow.statusTone === "done" ? "View match" : "Review"
                             Layout.preferredWidth: 102
-                            enabled: !s.busy && itemRow.statusText !== "Sent to Recycle Bin" && itemRow.statusText !== "Moved to reject folder"
+                            enabled: !s.busy && !itemRow.downloading && itemRow.statusText !== "Sent to Recycle Bin" && itemRow.statusText !== "Moved to reject folder"
                             Accessible.name: text + " for " + itemRow.fileName
                             onClicked: review.backend.openWizard(itemRow.uid)
                         }
                         ActionButton {
-                            text: "⋯"; padding: 3; Layout.preferredWidth: 36; enabled: !s.busy
+                            text: "⋯"; padding: 3; Layout.preferredWidth: 36; enabled: !s.busy && !itemRow.downloading
                             Accessible.name: "Actions for " + itemRow.fileName
                             onClicked: rowMenu.open()
                             Menu {

@@ -248,18 +248,22 @@ class WatchFolders(QObject):
                 try:
                     self.progress.emit(root, "Checking for new or changed media...")
                     snapshot = inventory(root, exclusions)
+                    held = set()
+                    if hasattr(self, 'download_guard'):
+                        held = self.download_guard(snapshot)
+                        snapshot = {k: v for k, v in snapshot.items() if k not in held}
                     ready = self.index.ready(snapshot, time.monotonic(), time.time(), scope=root)
                     unprocessed = frozenset(p for p, sig in snapshot.items() if self.index.seen.get(p) != sig)
-                    status = "Files queued for scanning" if ready else "Waiting for files to settle" if unprocessed else "Watching"
-                    self.progress.emit(root, dict(status=status, waiting=len(unprocessed)-len(ready),
+                    status = "Files queued for scanning" if ready else "Waiting for files to settle" if unprocessed else "Waiting for downloads" if held else "Watching"
+                    self.progress.emit(root, dict(status=status, waiting=len(unprocessed)-len(ready)+len(held),
                         queued=len(ready), scanning=0, completed=(), unprocessed=unprocessed,
                         present=frozenset(snapshot)))
-                    prepared.append((row, snapshot, ready))
-                except OSError as exc:
+                    prepared.append((row, snapshot, ready, held))
+                except (OSError, ValueError) as exc:
                     status = "Could not check folder: " + str(exc)
                     self.progress.emit(root, dict(status=status, waiting=0, queued=0, scanning=0))
                     result.append((root, [], status))
-            for row, snapshot, ready in prepared:
+            for row, snapshot, ready, held in prepared:
                 if self.closed.is_set():
                     break
                 root = row["path"]
@@ -267,7 +271,7 @@ class WatchFolders(QObject):
                     paths = ready[:32]
                     unprocessed = frozenset(p for p, sig in snapshot.items() if self.index.seen.get(p) != sig)
                     present = frozenset(snapshot)
-                    waiting = len(unprocessed) - len(ready)
+                    waiting = len(unprocessed) - len(ready) + len(held)
                     active, started, completed = set(), set(), set()
                     blocked, in_use, unreadable = set(), set(), {}
                     def publish(status):
@@ -277,7 +281,7 @@ class WatchFolders(QObject):
                             blockedReason=next(iter(unreadable.values()), ''),
                             completed=tuple(completed), unprocessed=unprocessed, present=present))
                     if not paths:
-                        status = "Waiting for files to settle" if waiting else "Watching"
+                        status = "Waiting for downloads" if held else "Waiting for files to settle" if waiting else "Watching"
                         publish(status)
                         result.append((root, [], status))
                         continue
@@ -354,6 +358,7 @@ class WatchFolders(QObject):
                     status = ("Files queued for scanning" if len(ready) > len(started) + len(blocked) else
                               "Some files could not be read" if unreadable else
                               "Files are in use by another app" if in_use else
+                              "Waiting for downloads" if held else
                               "Waiting for files to settle" if waiting else "Watching")
                     publish(status)
                     result.append((root, accepted, status))

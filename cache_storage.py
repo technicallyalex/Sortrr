@@ -167,13 +167,16 @@ def relocate(data, destination, progress=lambda done, total: None):
             shutil.rmtree(stage)
 
 
-def clear(location):
+def clear(location, activity=None):
     location = Path(location).resolve()
     # Validate every entry before any recursive removal.
     inventory(location)
+    if activity: activity.phase('Clearing cache', len(CATEGORIES),unit='folders')
     for category in CATEGORIES:
+        if activity: activity.item(category)
         path = location / category
         if path.parent != location or path.name not in CATEGORIES or is_link(path):
             raise ValueError("Invalid cache path.")
         if path.exists():
             shutil.rmtree(path)
+        if activity: activity.advance()

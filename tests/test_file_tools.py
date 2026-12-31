@@ -48,7 +48,7 @@ class FileToolsTests(unittest.TestCase):
         self.assertEqual(set(core.cleanup_empty_folders(plan,{junk})),expected)
         result,journal=core.apply_cleanup(plan,{junk})
         self.assertEqual((result['files'],result['folders']),(1,3)); self.assertTrue(kept.exists()); self.assertTrue(self.source.exists())
-        self.assertTrue((self.source/'.sortrr-trash').is_dir()); self.assertEqual(core.undo(journal),4)
+        self.assertTrue((self.source/'.sortrr-trash'/'.ignore').is_file()); self.assertEqual(core.undo(journal),4)
         self.assertTrue(junk.exists()); self.assertTrue((self.source/'Empty').is_dir())
     def test_cleanup_can_preserve_empty_folders(self):
         junk=self.file('Old/readme.txt'); plan=core.plan_cleanup(self.source)

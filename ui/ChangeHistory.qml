@@ -252,7 +252,8 @@ Dialog {
                 }
             }
         }
-        Detail { Layout.fillWidth: true; visible: !!history.resultText; text: history.resultText }
+        TaskProgress { Layout.fillWidth: true }
+        Detail { Layout.fillWidth: true; visible: !!history.resultText && !history.busy; text: history.resultText }
         RowLayout {
             Layout.fillWidth: true
             ActionButton { text: "Close"; onClicked: history.close() }

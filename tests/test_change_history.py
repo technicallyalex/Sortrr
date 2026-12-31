@@ -25,6 +25,35 @@ class ChangeHistoryTests(unittest.TestCase):
         media.status = 'Ready'
         return media
 
+    def test_fast_move_skips_reads_but_rejects_a_replaced_file(self):
+        movie = self.movie('Example')
+        library = self.root / 'library'
+        with patch.object(core, 'digest', side_effect=AssertionError('Unexpected content read')):
+            count, journal = core.organize([movie], library, mode='move', skip_move_checksums=True)
+            self.assertEqual(count, 1)
+            record = core.read_file_changes(journal)[0].record
+            self.assertNotIn('sha256', record)
+            target = core.destination(movie, library)
+            self.assertEqual(core.undo(journal), 1)
+            self.assertTrue(movie.source.exists())
+
+            movie = core.parse(movie.source)
+            movie.chosen = {'title': 'Example', 'year': '2020'}
+            movie.status = 'Ready'
+            _, journal = core.organize([movie], library, mode='move', skip_move_checksums=True)
+            target.write_bytes(b'changed contents')
+            self.assertEqual(core.undo(journal), 0)
+            self.assertEqual(target.read_bytes(), b'changed contents')
+
+    def test_fast_preference_keeps_checksum_for_copies_and_unknown_volumes(self):
+        library = self.root / 'library'
+        _, copy = core.organize([self.movie('Copy')], library, skip_move_checksums=True)
+        with patch.object(core, 'same_volume', return_value=False):
+            _, move = core.organize([self.movie('Move')], library, mode='move', skip_move_checksums=True)
+        for journal in (copy, move):
+            self.assertIn('sha256', core.read_file_changes(journal)[0].record)
+            self.assertEqual(core.undo(journal), 1)
+
     def test_revert_selected_in_older_run_keeps_other_files_and_remembers_result(self):
         first, second, third = (self.movie(name) for name in ('First', 'Second', 'Third'))
         library = self.root / 'library'

@@ -14,7 +14,7 @@ Dialog {
         candidate.title + (candidate.year ? " (" + candidate.year + ")" : "") + " · " + candidate.provider))
     readonly property bool manualMode: !!w.manualMode
     readonly property var manualPreview: manualMode && w.open && !w.complete
-        ? backend.manualEntryPreview(w.uid, titleField.text, yearField.text, kindBox.currentText, seasonBox.value, episodeBox.value)
+        ? backend.manualEntryPreview(w.uid, titleField.text, yearField.text, kindBox.currentText, seasonBox.value, episodeBox.value, endBox.value)
         : ({})
     readonly property bool hasCandidate: w.chosen >= 0 && w.chosen < (w.candidates || []).length
     readonly property color ink: Theme.ink
@@ -45,6 +45,7 @@ Dialog {
         kindBox.currentIndex = w.kind === "TV" ? 1 : 0
         seasonBox.value = w.season === undefined ? 1 : w.season
         episodeBox.value = w.episode || 1
+        endBox.value = w.episodeEnd || 0
     }
     ListModel { id: timelineModel }
     function syncTimeline() {
@@ -70,7 +71,7 @@ Dialog {
 
     function capture() {
         if (w.open && !w.complete)
-            backend.updateWizard(titleField.text, yearField.text, kindBox.currentText, seasonBox.value, episodeBox.value)
+            backend.updateWizard(titleField.text, yearField.text, kindBox.currentText, seasonBox.value, episodeBox.value, endBox.value)
     }
     function search() {
         capture()
@@ -126,6 +127,7 @@ Dialog {
                 objectName: "wizardFileMetadata"
                 Layout.fillWidth: true
                 text: [wizard.w.deferred ? "Skipped this pass" : wizard.w.fileStatus]
+                      .concat(wizard.w.kind === "TV" && wizard.w.episodeEnd ? ["Episodes " + wizard.w.episode + "–" + wizard.w.episodeEnd] : [])
                       .concat(wizard.w.metadata || []).filter(value => !!value).join("  ·  ")
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
@@ -358,21 +360,42 @@ Dialog {
                             }
                             Item { Layout.fillWidth: true }
                         }
-                        RowLayout {
+                        GridLayout {
                             visible: kindBox.currentIndex === 1
+                            Layout.fillWidth: true
+                            columns: 3; columnSpacing: 8; rowSpacing: 3
                             Label { text: "Season"; color: wizard.muted }
+                            Label { text: "First episode"; color: wizard.muted }
+                            Label { text: "Last episode"; color: wizard.muted }
                             SpinBox {
                                 id: seasonBox
                                 objectName: "wizardSeason"
+                                Layout.fillWidth: true; Layout.minimumWidth: 110
                                 from: 0; to: 99; value: 1; editable: true; enabled: !wizard.w.busy
                                 Accessible.name: "Season number"; onValueModified: wizard.capture()
                             }
-                            Label { text: "Episode"; color: wizard.muted }
                             SpinBox {
                                 id: episodeBox
                                 objectName: "wizardEpisode"
+                                Layout.fillWidth: true; Layout.minimumWidth: 110
                                 from: 1; to: 999; value: 1; editable: true; enabled: !wizard.w.busy
-                                Accessible.name: "Episode number"; onValueModified: wizard.capture()
+                                Accessible.name: "First episode"; onValueModified: {
+                                    if (endBox.value <= value) endBox.value = 0
+                                    wizard.capture()
+                                }
+                            }
+                            SpinBox {
+                                id: endBox
+                                objectName: "wizardEpisodeEnd"
+                                Layout.fillWidth: true; Layout.minimumWidth: 110
+                                from: 0; to: 999; value: 0; editable: true; enabled: !wizard.w.busy
+                                Accessible.name: "Last episode, zero for a single episode"
+                                textFromValue: function(n) { return n === 0 ? "—" : String(n) }
+                                onValueModified: {
+                                    if (value > 0 && value <= episodeBox.value)
+                                        value = episodeBox.value < 999 ? episodeBox.value + 1 : 0
+                                    wizard.capture()
+                                }
                             }
                         }
                     }

@@ -8,6 +8,15 @@ CheckBox {
     spacing: 9
     padding: 6
     font.pixelSize: 13
+    contentItem: Text {
+        text: control.text
+        font: control.font
+        color: control.enabled ? Theme.ink : Theme.disabled
+        leftPadding: control.indicator.width + control.spacing
+        verticalAlignment: Text.AlignVCenter
+        textFormat: Text.PlainText
+        wrapMode: Text.Wrap
+    }
     indicator: Rectangle {
         implicitWidth: 18; implicitHeight: 18
         x: control.leftPadding; y: (control.height - height) / 2

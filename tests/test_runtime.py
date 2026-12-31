@@ -26,6 +26,16 @@ class RuntimeTests(unittest.TestCase):
             self.assertIsNone(catalog.expected_runtime(candidate, 'TV', 1, 3))
             self.assertIsNone(catalog.expected_runtime(candidate, 'TV', 1, 4))
 
+    def test_combined_runtime_requires_distinct_broadcasts(self):
+        catalog=core.Catalog()
+        entries=[{'season':12,'number':n,'runtime':30,'airdate':'2009-04-23'} for n in (17,18)]
+        with patch.object(catalog,'get',return_value=entries):
+            candidate={'id':7583,'provider':'TVmaze'}
+            self.assertIsNone(catalog.expected_runtime(candidate,'TV',12,17,18))
+            entries[1]['airdate']='2009-04-24'
+            self.assertEqual(catalog.expected_runtime(candidate,'TV',12,17,18),3600)
+            self.assertIsNone(catalog.expected_runtime(candidate,'TV',12,17,19))
+
     def test_tolerance_scales_for_movies_and_has_episode_floor(self):
         self.assertEqual(core.compare_runtime(6300, 6000)['status'], 'Matches')
         self.assertEqual(core.compare_runtime(6301, 6000)['status'], 'Differs')

@@ -10,11 +10,18 @@ from PySide6.QtGui import QDesktopServices,QGuiApplication,QImage
 from PySide6.QtWidgets import QFileDialog
 from PySide6.QtMultimedia import QMediaPlayer,QAudioOutput,QMediaMetaData,QAudioDevice,QMediaDevices
 import core
+import sort_session
+from activity import Activity
+import library_check
+import connections
+import duplicates
+import threading
 import related_media
 import updates
 import cache_storage
 import windows_startup
 from watch_folders import WatchFolders
+from mcp_desktop import DesktopAccess
 import window_chrome  # Registers the native folder-window mask for QML.
 from app_paths import FROZEN
 from app_version import VERSION
@@ -43,11 +50,12 @@ class ArtworkCache:
         if self.path.exists():
             for p in self.path.iterdir():
                 if re.fullmatch(r'[a-f0-9]{64}\.png',p.name) and not p.is_symlink(): p.unlink()
-def runtime_key(candidate,kind,season,episode):
-    return [str(candidate.get('provider','')).upper(),str(candidate.get('id','')),kind,season,episode]
+def runtime_key(candidate,kind,season,episode,episode_end=None):
+    key = [str(candidate.get('provider','')).upper(),str(candidate.get('id','')),kind,season,episode]
+    return key+[episode_end] if episode_end else key
 
 def saved_runtime(m):
-    return m.runtime_check if m.chosen and m.runtime_check.get('key')==runtime_key(m.chosen,m.kind,m.season,m.episode) else {}
+    return m.runtime_check if m.chosen and m.runtime_check.get('key')==runtime_key(m.chosen,m.kind,m.season,m.episode,m.episode_end) else {}
 
 class MediaModel(QAbstractListModel):
     names=['uid','mediaTitle','fileName','filePath','mediaKind','releaseYear','seasonText','episodeText','statusText','statusTone','thumbnail','isSelected','isRemembered','runtimeStatus','runtimeLabel','relatedCount','scanPhase']
@@ -101,11 +109,27 @@ class Controller(QObject):
     relatedMediaChanged = Signal()
     audioOutputsChanged=Signal()
     progressResumed=Signal(str,str,str)
+    operationProgressChanged=Signal()
+    libraryResultsChanged=Signal()
+    motionChanged=Signal()
     scanStarted=Signal(); dialogRequested=Signal('QVariantMap'); toast=Signal(str); hoverReady=Signal(int,int,str,str)
     def __init__(self,parent=None):
         super().__init__(parent); self.invoke.connect(self.deliver,Qt.ConnectionType.QueuedConnection)
         self.items=[]; self.selected=set(); self.thumbs={}; self.thumb_requested=set(); self.busy=False; self.mutating=False; self.status='Choose a source folder to begin.'
+        self.source_error = ''
         self.source=''; self.destination=''; self.reject_folder=''; self.in_place=False; self.options=core.SortOptions(); self.auto_cleanup=False; self.sort_by='Source name'; self.descending=False
+        self.skip_move_checksums = False
+        self.active_sort = sort_session.describe()
+        self.sort_running = False
+        self.check_result = {}
+        self.duplicate_results = []
+        self.check_message = ''
+        self.pause_sort = threading.Event()
+        self.activity = Activity()
+        self.operation_snapshot = {}
+        self.activity_timer = QTimer(self)
+        self.activity_timer.setInterval(100)
+        self.activity_timer.timeout.connect(self.refresh_operation_progress)
         self.catalog=core.Catalog(); self.pending=None; self.last_sort=''; self.epoch=0; self.closed=False
         self.scanning=False
         self.scan_phase=''
@@ -126,6 +150,15 @@ class Controller(QObject):
         self.ops=ThreadPoolExecutor(max_workers=1,thread_name_prefix='sortrr-work'); self.details_pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='sortrr-info')
         self.previews=PreviewManager(cache_storage.root(core.DATA)/'previews',self.invoke.emit); self.art=ArtworkCache(cache_storage.root(core.DATA)/'posters')
         self.model=MediaModel(self); self.proxy=MediaProxy(self); self.proxy.setSourceModel(self.model)
+        self._counts = None
+        self._counts_busy = False
+        for model in (self.model, self.proxy):
+            for signal in (model.modelReset, model.rowsInserted, model.rowsRemoved, model.dataChanged, model.layoutChanged):
+                signal.connect(self.invalidate_counts)
+        self._motion_enabled = True
+        self.refresh_motion()
+        if QGuiApplication.instance():
+            QGuiApplication.instance().applicationStateChanged.connect(self.refresh_motion)
         self.notify_timer=QTimer(self); self.notify_timer.setSingleShot(True); self.notify_timer.setInterval(45); self.notify_timer.timeout.connect(self.stateChanged)
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -155,7 +188,18 @@ class Controller(QObject):
         self.refresh_audio_outputs()
         self.saved_progress = self.read_progress()
         self.tray_handler = None
+        self.services = connections.Store(core.DATA)
+        self.connection_status = {}
+        self.connection_findings = []
+        self.connection_message = ''
+        self.downloads_now = []
+        self.download_pending = False
+        self.download_timer = QTimer(self)
+        self.download_timer.setInterval(10000)
+        self.download_timer.timeout.connect(self.refresh_downloads)
+        self.download_timer.start()
         self.watch = WatchFolders(core.DATA, self)
+        self.watch.download_guard = self.guard_watch
         from PySide6.QtWidgets import QSystemTrayIcon
         self._start_in_tray = bool(self.watch.config['launch_in_tray'] and self.watch.config['background']
                                    and QSystemTrayIcon.isSystemTrayAvailable())
@@ -164,6 +208,12 @@ class Controller(QObject):
         self.watch.notification.connect(lambda path, message: self.toast.emit(message) if self.watch.config['notifications'] else None)
         self.watch.blocked = lambda: self.busy or self.pending is not None or self.closed or self.update_info['status'] in {'checking','downloading','installing'}
         self.watch.exclusions = self.watch_exclusions
+        self.mcp = DesktopAccess(self)
+
+    @Property(QObject, constant=True)
+    def mcpAccess(self):
+        return self.mcp
+
     @Property(bool, constant=True)
     def startInTray(self):
         return self._start_in_tray
@@ -284,11 +334,198 @@ class Controller(QObject):
     def hideToTray(self):
         return bool(self.tray_handler and self.tray_handler.hide())
 
+    connectionsChanged = Signal()
+    serviceConnected = Signal(str)
+
+    @Property('QVariantMap', notify=connectionsChanged)
+    def connections(self):
+        return {name: dict(self.services.profiles[name].public() if name in self.services.profiles else {},
+                           message=self.connection_status.get(name, self.services.errors.get(name, 'Not connected')))
+                for name in connections.SERVICES}
+
+    @Property('QVariantList', notify=connectionsChanged)
+    def connectionFindings(self):
+        return self.connection_findings
+
+    @Property('QVariantList', notify=connectionsChanged)
+    def downloads(self):
+        return self.downloads_now
+
+    @Slot(str, result=str)
+    def chooseConnectionFolder(self, current):
+        return QFileDialog.getExistingDirectory(None, 'Choose the local folder', current or self.source)
+
+    @Slot(str, str, str, str, str, str)
+    def connectService(self, name, url, local, remote, username, secret):
+        if self.busy or self.pending or self.watch.busy or name not in connections.SERVICES:
+            return
+        old = self.services.profiles.get(name)
+        if old and not secret and old.url == url.strip() and old.username == username.strip():
+            secret = old.secret
+        try:
+            profile = connections.Profile(name, url.strip(), local.strip(), remote.strip(),
+                                          username.strip(), secret if username else secret.strip())
+        except ValueError as exc:
+            self.toast.emit(str(exc))
+            return
+        self.connection_status[name] = 'Connecting…'
+        self.connectionsChanged.emit()
+        def job():
+            try:
+                if profile.local and not Path(profile.local).is_dir():
+                    raise ValueError('Choose a local folder that Sortrr can access.')
+                jobs = connections.Client(profile).test()
+                self.services.save(name, profile)
+                return jobs, ''
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                return [], str(exc) if isinstance(exc, ValueError) else 'Could not save or verify this connection.'
+        def done(result):
+            jobs, error = result
+            self.connection_status[name] = error or 'Connected'
+            if error:
+                self.toast.emit(error)
+            if not error:
+                self.connection_findings = []
+                self.connection_message = ''
+                if name == 'qBittorrent':
+                    self.downloads_now = jobs
+                    self.refresh_downloads()
+                self.status = name + ' connected.'
+                self.serviceConnected.emit(name)
+            self.connectionsChanged.emit()
+        self.work(job, done, phase='Connecting to ' + name)
+
+    @Slot(str)
+    def disconnectService(self, name):
+        if self.busy or self.pending or self.watch.busy or name not in connections.SERVICES:
+            return
+        try:
+            self.services.save(name)
+        except (OSError, ValueError):
+            self.toast.emit('Could not remove the saved connection.')
+            return
+        self.connection_status.pop(name, None)
+        self.connection_findings = []
+        self.connection_message = ''
+        if name == 'qBittorrent':
+            self.downloads_now = []
+        self.connectionsChanged.emit()
+
+    @Slot()
+    def refresh_downloads(self):
+        profile = self.services.profiles.get('qBittorrent')
+        if not profile or self.busy or self.closed or self.download_pending:
+            return
+        self.download_pending = True
+        def job():
+            try:
+                jobs = connections.download_list({"qBittorrent":profile})
+                message = 'Connected'
+            except (ValueError, OSError, KeyError, TypeError):
+                jobs = None
+                message = 'Unavailable · check connection'
+            def done():
+                self.download_pending = False
+                if self.services.profiles.get('qBittorrent') is not profile:
+                    return
+                self.connection_status['qBittorrent'] = message
+                if jobs is not None:
+                    self.downloads_now = jobs
+                    for uid, item in enumerate(self.items):
+                        if item.status.startswith('Downloading ·'):
+                            active = connections.holding(item.source, jobs)
+                            item.status = ('Downloading · ' + str(active['progress']) + '%'
+                                           if active else 'Download finished · scan again')
+                            self.model.changed(uid)
+                self.connectionsChanged.emit()
+            self.invoke.emit(done)
+        self.details_pool.submit(job)
+
+    @Property(str, notify=connectionsChanged)
+    def connectionMessage(self):
+        return self.connection_message
+
+    @Slot()
+    def checkConnections(self):
+        if self.busy or self.pending:
+            return
+        items = [m for m in self.items if m.chosen and m.status not in {core.REJECT_MOVED, core.REJECT_RECYCLED}]
+        profiles = dict(self.services.profiles)
+        self.connection_message = ''
+        self.connection_findings = []
+        self.connectionsChanged.emit()
+        def done(results):
+            self.connection_findings = results
+            self.connection_message = 'Check complete' if results else 'No folder mismatches found.'
+            self.connectionsChanged.emit()
+        def job():
+            try:
+                return connections.audit(profiles, items, self.activity)
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                return [{'title':'Could not complete the check', 'detail':str(exc) if isinstance(exc, ValueError)
+                         else 'Check your server addresses and folder mappings.'}]
+        self.work(job, done, phase='Checking library connections')
+
+    @Slot(int)
+    def preparePathRepair(self, index):
+        if self.busy or self.pending or not 0 <= index < len(self.connection_findings):
+            return
+        row = self.connection_findings[index]
+        change = row.get('repair') or row.get('rescan')
+        if not change:
+            return
+        self.pending = ('repair-path', change)
+        if row.get('rescan'):
+            self.dialogRequested.emit({'kind':'confirm', 'action':'repair-path',
+                'title':'Rescan in ' + change['service'], 'button':'Rescan',
+                'text':'Refresh this title using the existing folder.',
+                'rows':[{'label':row['title'], 'detail':change['old']}]})
+            return
+        self.dialogRequested.emit({'kind':'confirm', 'action':'repair-path',
+            'title':'Update ' + change['service'] + ' folder', 'button':'Update and rescan',
+            'text':'Only the manager record changes. Existing files stay in place.',
+            'rows':[{'label':row['title'], 'detail':change['old'] + ' → ' + change['new']}]})
+
+    def verify_sort(self, payload):
+        if payload:
+            items, output, _, _, options, _, rejects, _, _ = payload
+            paths = [entry[1] for entry in rejects]
+        else:
+            plan = sort_session.load()
+            items = [sort_session.media(row) for row in plan['items']]
+            output = Path(plan['output'])
+            options = core.SortOptions(**plan['options'])
+            paths = [Path(entry['media']['source']) for entry in plan['rejects']]
+        for media in items:
+            paths.extend((media.source, core.destination(media, output, options)))
+            paths.extend(Path(extra['path']) for extra in media.extras)
+        connections.ensure_idle(paths, self.services.profiles)
+
+    def guard_watch(self, snapshot):
+        jobs = connections.download_list(self.services.profiles)
+        return {path for path in snapshot if connections.holding(path, jobs)}
+
     @Slot(object)
     def deliver(self,fn):
         if self.closed: return
         try: fn()
         except Exception: log.exception('GUI callback failed')
+    def refresh_motion(self, *_):
+        enabled = True
+        if os.name == 'nt':
+            import ctypes
+            setting = ctypes.c_int()
+            # SPI_GETCLIENTAREAANIMATION tracks Windows Accessibility > Animation effects.
+            if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(setting), 0):
+                enabled = bool(setting.value)
+        if enabled != self._motion_enabled:
+            self._motion_enabled = enabled
+            self.motionChanged.emit()
+
+    @Property(bool, notify=motionChanged)
+    def motionEnabled(self):
+        return self._motion_enabled
+
     def notify(self):
         if not self.notify_timer.isActive(): self.notify_timer.start()
     @Property(bool, notify=darkModeChanged)
@@ -462,8 +699,7 @@ class Controller(QObject):
         self.cache_info.update(moving=True,measuring=False,message='Moving cache…')
         self.cacheChanged.emit()
         def progress(done,total):
-            message=f'Moving cache… {done/max(1,total):.0%}'
-            self.invoke.emit(lambda:self.cache_progress(message))
+            self.activity.phase('Moving cache', total, done, unit='bytes')
         def move():
             self.details_pool.shutdown(wait=True,cancel_futures=True)
             try:
@@ -485,34 +721,23 @@ class Controller(QObject):
             self.cacheChanged.emit()
             self.all_changed()
             self.refreshCacheInfo()
-        self.work(move,moved,mutation=True)
-
-    def cache_progress(self,message):
-        self.cache_info['message']=message
-        self.cacheChanged.emit()
+        self.work(move,moved,mutation=True,phase='Preparing cache move')
 
     @Property(QObject,constant=True)
     def mediaModel(self): return self.proxy
-    @Property('QVariantMap',notify=stateChanged)
-    def state(self):
-        visible = [self.items[i] for i in self.visible_ids()]
-        selected = [self.items[i] for i in self.selected_visible()]
-        connected = bool(os.environ.get('SORTRR_TMDB_TOKEN', '').strip())
-        return {
-            'source': self.source, 'destination': self.destination, 'inPlace': self.in_place,
-            'savedSource': self.saved_progress['source'] if self.saved_progress else '',
-            'savedStage': self.saved_progress['stage'] if self.saved_progress else '',
-            'rejectFolder': self.reject_folder,
+    def invalidate_counts(self, *_):
+        self._counts = None
+
+    def media_counts(self):
+        if self._counts is not None and self._counts_busy == self.busy:
+            return self._counts
+        ids = self.visible_ids()
+        visible = [self.items[i] for i in ids]
+        selected = [self.items[i] for i in ids if i in self.selected]
+        self._counts_busy = self.busy
+        self._counts = {
             'rejected': sum(m.status == core.REJECTED for m in self.items),
-            'canRecycle': QFile.supportsMoveToTrash(),
-            'autoRename': self.options.rename_files, 'autoCleanup': self.auto_cleanup,
-            'scanning':self.scanning,'scanPhase':self.scan_phase,'scanTotal':self.scan_total,
-            'scanCompleted':self.scan_completed,'scanDiscovered':self.scan_discovered,
-            'scanFolder':self.scan_folder,
-            'scanActive':sum(value=='identifying' for value in self.scan_states.values()) if self.scanning else 0,
-            'scanQueued':sum(value=='queued' for value in self.scan_states.values()) if self.scanning else 0,
-            'busy': self.busy, 'mutating': self.mutating, 'status': self.status,
-            'relatedCount': len(self.related),
+            'duplicateCount': len(duplicates.groups(self.items)) if not self.busy else 0,
             'total': len(self.items), 'ready': sum(m.status == 'Ready' for m in self.items),
             'unresolved': len(core.unresolved_media(self.items)),
             'visible': len(visible), 'visibleReady': sum(m.status == 'Ready' for m in visible),
@@ -521,13 +746,37 @@ class Controller(QObject):
             'selected': len(selected), 'selectedReady': sum(m.status == 'Ready' for m in selected),
             'selectedMatched': sum(bool(m.chosen) for m in selected),
             'selectedSkippable': sum(m.status == 'Ready' for m in selected) + len(core.unresolved_media(selected)),
+            'selectedReidentifiable': sum(m.status not in {core.REJECTED, core.REJECT_MOVED, core.REJECT_RECYCLED} for m in selected),
+        }
+        return self._counts
+
+    @Property('QVariantMap',notify=stateChanged)
+    def state(self):
+        connected = bool(os.environ.get('SORTRR_TMDB_TOKEN', '').strip())
+        return {
+            **self.media_counts(),
+            'source': self.source, 'sourceError': self.source_error, 'destination': self.destination, 'inPlace': self.in_place,
+            'savedSource': self.saved_progress['source'] if self.saved_progress else '',
+            'savedStage': self.saved_progress['stage'] if self.saved_progress else '',
+            'rejectFolder': self.reject_folder,
+            'canRecycle': QFile.supportsMoveToTrash(),
+            'directLibrary': self.options.direct_library, 'autoRename': self.options.rename_files, 'autoCleanup': self.auto_cleanup,
+            'skipMoveChecksums': self.skip_move_checksums,
+            'activeSort': self.active_sort, 'sortRunning': self.sort_running,
+            'pausing': self.pause_sort.is_set() and self.sort_running,
+            'scanning':self.scanning,'scanPhase':self.scan_phase,'scanTotal':self.scan_total,
+            'scanCompleted':self.scan_completed,'scanDiscovered':self.scan_discovered,
+            'scanFolder':self.scan_folder,
+            'scanActive':sum(value=='identifying' for value in self.scan_states.values()) if self.scanning else 0,
+            'scanQueued':sum(value=='queued' for value in self.scan_states.values()) if self.scanning else 0,
+            'busy': self.busy, 'mutating': self.mutating, 'status': self.status,
+            'relatedCount': len(self.related),
             'lastSort': self.last_sort,
             'query': self.proxy.query, 'filter': self.proxy.kind, 'runtimeFilter': self.proxy.runtime,
             'reviewOnly': self.proxy.review, 'readyOnly': self.proxy.ready_only,
             'rejectedOnly': self.proxy.rejected_only,
-            'selectedReidentifiable': sum(m.status not in {core.REJECTED, core.REJECT_MOVED, core.REJECT_RECYCLED} for m in selected),
             'sortBy': self.sort_by, 'descending': self.descending,
-            'preset': core.preset_name(replace(self.options, rename_files=True)),
+            'preset': core.preset_name(replace(self.options, rename_files=True, direct_library=False)),
             'movieLayout': self.options.movie_layout, 'showLayout': self.options.show_layout,
             'idStyle': self.options.id_style, 'connected': connected,
         }
@@ -583,12 +832,13 @@ class Controller(QObject):
     def row(self,uid):
         m=self.items[uid]; c=m.chosen or {}; status=m.status
         tone='good' if status=='Ready' else ('done' if status in {'Copied','Moved','Renamed','Already organized','Previously copied','Previously moved',core.REJECT_MOVED,core.REJECT_RECYCLED} else ('muted' if status=='Skipped by you' else ('error' if status.startswith('Lookup failed') or status=='Connect TMDb' else 'review')))
-        return dict(scanPhase=self.scan_states.get(uid,'') if self.scanning else '',relatedCount=len(m.extras),uid=uid,mediaTitle=c.get('title',m.query),fileName=self.actual(m).name,filePath=str(self.actual(m)),mediaKind=m.kind,releaseYear=c.get('year',m.year),seasonText=str(m.season) if m.season is not None else '',episodeText=f'S{m.season:02d}E{m.episode:02d}' if m.season is not None and m.episode is not None else '',statusText=status,statusTone=tone,thumbnail=self.thumbs.get(uid,''),isSelected=uid in self.selected,isRemembered=m.cached,runtimeStatus=saved_runtime(m).get('status','Unchecked'),runtimeLabel=saved_runtime(m).get('label','Runtime not checked'))
+        return dict(scanPhase=self.scan_states.get(uid,'') if self.scanning else '',relatedCount=len(m.extras),uid=uid,mediaTitle=c.get('title',m.query),fileName=self.actual(m).name,filePath=str(self.actual(m)),mediaKind=m.kind,releaseYear=c.get('year',m.year),seasonText=str(m.season) if m.season is not None else '',episodeText=m.episode_label,statusText=status,statusTone=tone,thumbnail=self.thumbs.get(uid,''),isSelected=uid in self.selected,isRemembered=m.cached,runtimeStatus=saved_runtime(m).get('status','Unchecked'),runtimeLabel=saved_runtime(m).get('label','Runtime not checked'))
     def visible_ids(self): return [self.proxy.mapToSource(self.proxy.index(i,0)).row() for i in range(self.proxy.rowCount())]
     def selected_visible(self): return [i for i in self.visible_ids() if i in self.selected]
     def load_settings(self):
         try:
             d=json.loads((core.DATA/'settings.json').read_text(encoding='utf-8-sig')); self.source=d.get('source',''); self.destination=d.get('library',''); self.reject_folder=d.get('reject_folder',''); self.in_place=bool(d.get('in_place',False)); self.options=core.SortOptions(**d.get('sorting',{})); self.auto_cleanup=bool(d.get('auto_cleanup',False)); self.proxy.kind=d.get('media_filter','All media'); self.sort_by=d.get('sort_by','Source name'); self.descending=bool(d.get('descending',False)); self.audio_device_id=str(d.get('audio_output_device') or ''); self.appearance_mode=d.get('appearance', ('dark' if d.get('dark_mode') is True else 'light') if 'dark_mode' in d else 'system'); self.appearance_mode=self.appearance_mode if self.appearance_mode in {'system','light','dark'} else 'system'
+            self.skip_move_checksums = d.get('skip_move_checksums') is True
         except (OSError,ValueError,TypeError): pass
         token=core.DATA/'tmdb-token.txt'
         try:
@@ -597,7 +847,7 @@ class Controller(QObject):
         self.proxy.field=core.VIEW_SORT_FIELDS.get(self.sort_by,'file'); self.proxy.sort(0,Qt.SortOrder.DescendingOrder if self.descending else Qt.SortOrder.AscendingOrder)
     def save(self):
         core.DATA.mkdir(parents=True,exist_ok=True)
-        (core.DATA/'settings.json').write_text(json.dumps(dict(source=self.source,library=self.destination,reject_folder=self.reject_folder,in_place=self.in_place,sorting=self.options.to_dict(),auto_cleanup=self.auto_cleanup,media_filter=self.proxy.kind,sort_by=self.sort_by,descending=self.descending,audio_output_device=self.audio_device_id,appearance=self.appearance_mode,dark_mode=self.dark_mode)),encoding='utf-8')
+        (core.DATA/'settings.json').write_text(json.dumps(dict(source=self.source,library=self.destination,reject_folder=self.reject_folder,in_place=self.in_place,sorting=self.options.to_dict(),auto_cleanup=self.auto_cleanup,skip_move_checksums=self.skip_move_checksums,media_filter=self.proxy.kind,sort_by=self.sort_by,descending=self.descending,audio_output_device=self.audio_device_id,appearance=self.appearance_mode,dark_mode=self.dark_mode)),encoding='utf-8')
     def read_progress(self):
         try:
             progress = json.loads((core.DATA / 'progress.json').read_text(encoding='utf-8'))
@@ -703,15 +953,24 @@ class Controller(QObject):
 
         def load():
             history = core.History()
+            jobs = connections.download_list(self.services.profiles)
             items = []
             remap = {}
+            self.activity.phase('Opening saved progress',len(checkpoint['rows']))
             for old_uid, row in enumerate(checkpoint['rows']):
+                if old_uid: self.activity.advance()
+                self.activity.item(str(row.get('path','')) if isinstance(row,dict) else '')
                 try:
                     path = core.source_boundary(Path(row['path']), source)
                     if path.suffix.lower() not in core.VIDEO:
                         continue
                     media = core.parse(path)
                     if list(media.signature) != row['signature']:
+                        continue
+                    active = connections.holding(path, jobs)
+                    if active:
+                        media.status = f"Downloading · {active['progress']}%"
+                        items.append(media)
                         continue
                     if not history.restore(media, output, 'move' if in_place else 'copy', options):
                         media.status = row['status']
@@ -720,12 +979,14 @@ class Controller(QObject):
                     continue
                 remap[old_uid] = len(items)
                 items.append(media)
+            if checkpoint['rows']: self.activity.advance()
             related = []
             for extra in checkpoint.get('related', []):
                 try:
                     path = core.source_boundary(Path(extra['path']),source)
                     stat = path.stat()
-                    if (path.suffix.lower() in core.VIDEO and extra['category'] in related_media.EXTRA_TYPES
+                    if (not connections.holding(path, jobs) and path.suffix.lower() in core.VIDEO
+                            and extra['category'] in related_media.EXTRA_TYPES
                             and [stat.st_size,stat.st_mtime_ns] == extra['signature']):
                         related.append(dict(extra))
                 except (OSError,ValueError,KeyError,TypeError):
@@ -735,6 +996,7 @@ class Controller(QObject):
 
         def resume(result):
             items, remap, related = result
+            self.source_error = ''
             self.source = checkpoint['source']
             self.destination = destination
             self.in_place = in_place
@@ -764,7 +1026,7 @@ class Controller(QObject):
             if checkpoint['stage'] == 'wizard' and checkpoint.get('wizard'):
                 self.resume_wizard(checkpoint['wizard'], remap)
 
-        self.work(load, resume)
+        self.work(load, resume,phase='Opening saved progress')
 
     def resume_wizard(self, wizard, remap):
         if not isinstance(wizard, dict):
@@ -795,8 +1057,22 @@ class Controller(QObject):
         self.show_step()
 
     def output(self): return self.source if self.in_place else self.destination
-    def work(self,fn,done=None,mutation=False):
+    @Property('QVariantMap', notify=operationProgressChanged)
+    def operationProgress(self):
+        return self.operation_snapshot
+
+    def refresh_operation_progress(self):
+        snapshot = self.activity.snapshot()
+        if snapshot != self.operation_snapshot:
+            self.operation_snapshot = snapshot
+            self.operationProgressChanged.emit()
+
+    def work(self,fn,done=None,mutation=False,phase=''):
         if self.busy: return
+        if phase:
+            self.activity.phase(phase)
+            self.refresh_operation_progress()
+            self.activity_timer.start()
         self.busy=True; self.mutating=mutation; self.stateChanged.emit()
         if mutation: self.player.stop(); self.player.setSource(QUrl())
         def task():
@@ -817,7 +1093,13 @@ class Controller(QObject):
                     result = fn()
             except Exception as exc: error=str(exc); log.exception('Operation failed')
             def finish():
+                self.activity_timer.stop()
+                self.activity.clear()
+                self.refresh_operation_progress()
                 self.busy=False; self.mutating=False
+                if self.sort_running:
+                    self.sort_running = False
+                    self.active_sort = sort_session.describe()
                 if self.previews.closed: self.previews=PreviewManager(cache_storage.root(core.DATA)/'previews',self.invoke.emit); self.thumb_requested.clear()
                 if error:
                     self.scanning=False
@@ -833,6 +1115,8 @@ class Controller(QObject):
         if self.busy: return
         if field=='source':
             if self.source!=value:
+                self.source_error = ''
+                self.duplicate_results = []
                 self.source=value; self.epoch+=1; self.selected.clear(); self.thumbs.clear(); self.thumb_requested.clear(); self.model.reset()
                 self.set_related([])
                 self.status='Source changed. Scan to identify files.'; self.last_sort=''
@@ -855,6 +1139,14 @@ class Controller(QObject):
     def setAutomatic(self,move,rename,cleanup):
         if self.busy: return
         self.in_place=move; self.options=replace(self.options,rename_files=rename); self.auto_cleanup=cleanup; self.recheck(); self.save(); self.stateChanged.emit()
+    @Slot(bool)
+    def setSkipMoveChecksums(self, enabled):
+        if self.busy or self.pending or self.skip_move_checksums == enabled:
+            return
+        self.skip_move_checksums = enabled
+        self.save()
+        self.stateChanged.emit()
+
     @Slot(str)
     def setQuery(self,text): self.proxy.query=text.casefold(); self.proxy.invalidateFilter(); self.notify()
     @Slot(str)
@@ -885,12 +1177,14 @@ class Controller(QObject):
     def setSort(self,name,descending): self.sort_by=name; self.descending=descending; self.proxy.field=core.VIEW_SORT_FIELDS.get(name,'file'); self.proxy.invalidate(); self.proxy.sort(0,Qt.SortOrder.DescendingOrder if descending else Qt.SortOrder.AscendingOrder); self.save(); self.notify()
     @Slot(int,bool)
     def select(self,uid,checked):
+        if not 0 <= uid < len(self.items) or self.items[uid].status.startswith("Download"): return
         if checked: self.selected.add(uid)
         else: self.selected.discard(uid)
         self.model.changed(uid); self.notify()
     @Slot(bool)
     def selectVisible(self,checked):
         for uid in self.visible_ids():
+            if self.items[uid].status.startswith("Download"): continue
             if checked: self.selected.add(uid)
             else: self.selected.discard(uid)
             self.model.changed(uid)
@@ -901,10 +1195,14 @@ class Controller(QObject):
     @Slot()
     def scan(self):
         if self.busy: return
+        self.duplicate_results = []
         src = Path(self.source).expanduser()
         if not self.source or not src.is_dir():
-            self.toast.emit('Choose an existing source folder.')
+            self.source_error = 'Choose an existing source folder.'
+            self.status = self.source_error
+            self.stateChanged.emit()
             return
+        self.source_error = ''
         src = src.resolve()
         dest = Path(self.output()).expanduser().resolve() if self.output() else None
         if not self.in_place and dest and (src == dest or src.is_relative_to(dest)):
@@ -942,9 +1240,21 @@ class Controller(QObject):
                     last_update=now
                     self.invoke.emit(lambda folder=folder,count=count:discovered(folder,count))
             media,related=related_media.inventory(src,excluded,core.VIDEO,core.is_link,core.parse,discovery)
+            jobs = connections.download_list(self.services.profiles)
+            held = {m.source for m in media if connections.holding(m.source, jobs)}
+            for m in media:
+                if m.source not in held:
+                    continue
+                m.status = 'Downloading · ' + str(connections.holding(m.source, jobs)['progress']) + '%'
+            related = [e for e in related if not connections.holding(e['path'], jobs)]
             history.restore_related(media,related)
+            self.invoke.emit(lambda: self.set_downloads(jobs))
             self.invoke.emit(lambda:prepared(media,related))
-            return core.identify_batch(enumerate(media),self.catalog,history,dest,mode,options=options,
+            for uid, item in enumerate(media):
+                if item.source in held:
+                    self.invoke.emit(lambda uid=uid: self.scan_finished_item(uid))
+            return core.identify_batch(((uid, m) for uid, m in enumerate(media) if m.source not in held),
+                self.catalog,history,dest,mode,options=options,
                 started=lambda uid:self.invoke.emit(lambda uid=uid:self.scan_started_item(uid)),
                 report=lambda uid,m:self.invoke.emit(lambda uid=uid:self.scan_finished_item(uid)),
                 finish_scan_on_setup=True)
@@ -955,6 +1265,9 @@ class Controller(QObject):
             if result['setup']:
                 self.status = 'Scan complete. Connect TMDb for movie lookup, or create entries manually.'
             else: self.status=f"Scan complete. {result['completed']} files, {result['remembered']} remembered, {result['errors']} errors."
+            waiting = sum(m.status.startswith('Downloading ·') for m in self.items)
+            if waiting:
+                self.status += f' {waiting} waiting for qBittorrent.'
             if self.related:
                 unassigned=sum(not extra['owner'] for extra in self.related)
                 self.status+=f" Found {len(self.related)} bonus videos."
@@ -964,6 +1277,10 @@ class Controller(QObject):
                 self.watch.reviewed(str(src))
         self.work(job,done)
         self.scanStarted.emit()
+    def set_downloads(self, jobs):
+        self.downloads_now = jobs
+        self.connectionsChanged.emit()
+
     def scan_started_item(self,uid):
         self.scan_states[uid]='identifying'
         self.model.changed(uid)
@@ -1021,7 +1338,7 @@ class Controller(QObject):
 
     @Slot(int)
     def requestThumbnail(self,uid):
-        if self.mutating or not 0<=uid<len(self.items): return
+        if self.mutating or not 0<=uid<len(self.items) or self.items[uid].status.startswith('Download'): return
         m=self.items[uid]; path=self.actual(m); key=(uid,str(path),self.epoch)
         if key in self.thumb_requested: return
         self.thumb_requested.add(key); epoch=self.epoch
@@ -1031,7 +1348,7 @@ class Controller(QObject):
         if not self.previews.request(path,done,size=(160,90),fraction=.1): self.thumb_requested.discard(key)
     @Slot(int,float,int)
     def requestHover(self,uid,fraction,token):
-        if self.mutating or not 0<=uid<len(self.items): return
+        if self.mutating or not 0<=uid<len(self.items) or self.items[uid].status.startswith('Download'): return
         epoch=self.epoch
         def done(frame,error):
             if epoch==self.epoch and frame: self.hoverReady.emit(uid,token,QUrl.fromLocalFile(str(frame.path)).toString(),timestamp(frame.seconds)+' / '+timestamp(frame.duration))
@@ -1084,42 +1401,47 @@ class Controller(QObject):
     def setRuntimeFilter(self,value):
         if value not in {'Any length','Matches','Differs','Unknown','Unchecked'}: return
         self.proxy.runtime=value; self.proxy.invalidateFilter(); self.notify()
-    def measure_runtime(self,path,candidate,kind,season,episode):
+    def measure_runtime(self,path,candidate,kind,season,episode,episode_end=None):
         if candidate.get('provider') == 'Manual':
             return {**core.compare_runtime(None, None), 'label': 'No database runtime for this manual entry'}
         try: local=self.previews.probe(path)[2]['duration']
         except (OSError,RuntimeError,ValueError) as exc: return {**core.compare_runtime(None,None),'label':'File runtime unavailable: '+str(exc)}
-        try: expected=self.catalog.expected_runtime(candidate,kind,season,episode)
+        try: expected=self.catalog.expected_runtime(candidate,kind,season,episode,episode_end)
         except (OSError,RuntimeError,ValueError) as exc: return {**core.compare_runtime(local,None),'label':'Database runtime unavailable: '+str(exc)}
+        if episode_end and expected is None:
+            return {**core.compare_runtime(local,None),'label':'Combined episode runtime unavailable'}
         return core.compare_runtime(local,expected)
     @Slot()
     def checkRuntimes(self):
         if self.busy: return
         ids=[i for i in (self.selected_visible() or self.visible_ids()) if self.items[i].chosen]
         if not ids: self.toast.emit('Identify files before checking their runtimes.'); return
-        jobs=[(i,self.actual(m),m.chosen,m.kind,m.season,m.episode) for i in ids for m in [self.items[i]]]
+        jobs=[(i,self.actual(m),m.chosen,m.kind,m.season,m.episode,m.episode_end) for i in ids for m in [self.items[i]]]
         self.status=f'Checking runtimes for {len(jobs)} files...'
         def apply(uid,result):
             self.items[uid].runtime_check=result; self.model.changed(uid); self.notify()
         def check(job):
-            uid,path,candidate,kind,season,episode=job
+            uid,path,candidate,kind,season,episode,episode_end=job
             try:
                 stat=path.stat()
                 if (stat.st_size,stat.st_mtime_ns)!=self.items[uid].signature: raise ValueError('File changed; scan again.')
-                result=self.measure_runtime(path,candidate,kind,season,episode)
+                result=self.measure_runtime(path,candidate,kind,season,episode,episode_end)
                 updated=path.stat()
                 if (updated.st_size,updated.st_mtime_ns)!=(stat.st_size,stat.st_mtime_ns): raise ValueError('File changed; scan again.')
             except (OSError,ValueError) as exc:
                 result={**core.compare_runtime(None,None),'label':str(exc)}
-            result['key']=runtime_key(candidate,kind,season,episode)
+            result['key']=runtime_key(candidate,kind,season,episode,episode_end)
             return uid,path,result
         def run():
+            self.activity.phase('Checking runtimes',len(jobs))
             counts={'Matches':0,'Differs':0,'Unknown':0}
             history=core.History()
             with ThreadPoolExecutor(max_workers=8) as pool:
                 for start in range(0,len(jobs),32):
                     for future in as_completed([pool.submit(check,j) for j in jobs[start:start+32]]):
                         uid,path,result=future.result(); counts[result['status']]+=1
+                        self.activity.advance(result['status']=='Unknown')
+                        self.activity.item(path.name, 'Last checked')
                         if result['status']!='Unknown':
                             try: history.save(replace(self.items[uid],source=path,runtime_check=result))
                             except OSError: pass
@@ -1127,23 +1449,29 @@ class Controller(QObject):
             return counts
         def done(counts):
             self.status=f"Runtime check complete: {counts['Matches']} match, {counts['Differs']} differ, {counts['Unknown']} unknown."
-        self.work(run,done)
+        self.work(run,done,phase='Checking runtimes')
     @Slot()
     def requestDatabase(self):
         self.dialogRequested.emit({'kind':'database'})
     @Slot(str,str,str)
     def setLayouts(self,movie,show,ids):
         if self.busy: return
-        try: self.options=core.SortOptions(movie,show,ids,self.options.rename_files)
+        try: self.options=core.SortOptions(movie,show,ids,self.options.rename_files,self.options.direct_library)
         except ValueError as exc: self.toast.emit(str(exc)); return
         self.recheck(); self.save(); self.stateChanged.emit()
     @Slot(str)
     def setPreset(self,name):
         if not self.busy and name in core.LAYOUT_PRESETS:
-            self.options=replace(core.LAYOUT_PRESETS[name].options,rename_files=self.options.rename_files); self.recheck(); self.save(); self.stateChanged.emit()
+            self.options=replace(core.LAYOUT_PRESETS[name].options,rename_files=self.options.rename_files,direct_library=self.options.direct_library); self.recheck(); self.save(); self.stateChanged.emit()
+    @Slot(bool)
+    def setDirectLibrary(self,enabled):
+        if self.busy or self.pending or self.options.direct_library==enabled: return
+        self.options=replace(self.options,direct_library=enabled)
+        self.recheck(); self.save(); self.stateChanged.emit()
     @Slot(str,str,str,bool,result='QVariantList')
-    def layoutExamples(self,movie,show,ids,rename):
-        options=core.SortOptions(movie,show,ids,rename)
+    @Slot(str,str,str,bool,bool,result='QVariantList')
+    def layoutExamples(self,movie,show,ids,rename,direct=False):
+        options=core.SortOptions(movie,show,ids,rename,direct)
         examples=[
             core.Media(Path('Example.Movie.2020.mp4'),'Example Movie','2020',chosen={'title':'Example Movie','year':'2020','provider':'TMDB','id':12345}),
             core.Media(Path('Example.Show.S01E02.mkv'),'Example Show','2018',1,2,chosen={'title':'Example Show','year':'2018','provider':'TVmaze','id':1,'external_ids':{'thetvdb':54321}}),
@@ -1172,7 +1500,7 @@ class Controller(QObject):
         if not media.source.exists():
             media.status = 'File unavailable; scan again'
         elif history.key(media.source) == history.key(core.destination(media, output, self.options)):
-            media.status = 'Ready' if related_media.needs_sort(media,core.destination(media,output,self.options),self.options) else 'Already organized'
+            media.status = 'Ready' if core.needs_sort(media,core.destination(media,output,self.options),self.options) else 'Already organized'
         elif history.processed(media, output, 'move' if self.in_place else 'copy', self.options):
             media.status = 'Previously moved' if self.in_place else 'Previously copied'
         else:
@@ -1189,10 +1517,120 @@ class Controller(QObject):
                 self.recheck_match(media, output, history)
                 self.model.changed(uid)
 
+    @Property('QVariantMap', notify=libraryResultsChanged)
+    def libraryResults(self):
+        return self.check_result
+
+    @Property('QVariantList', notify=stateChanged)
+    def duplicateResults(self):
+        return self.duplicate_results
+
+    @Property(str, notify=stateChanged)
+    def checkMessage(self):
+        return self.check_message
+
+    @Slot(str, str, str, str)
+    def checkLibrary(self, url, key, local, remote):
+        if self.busy or self.pending: return
+        self.check_result = {}
+        self.libraryResultsChanged.emit()
+        self.check_message = ''
+        if not local.strip():
+            self.toast.emit('Choose a local library folder.')
+            return
+        self.status = 'Reading Jellyfin library…'
+        def job():
+            saved = self.services.profiles.get('Jellyfin')
+            if not key and saved and saved.url == url.strip():
+                key_value = saved.secret
+            else:
+                key_value = key
+            server = (connections.Client(saved) if saved and saved.url == url.strip() and not key
+                      else library_check.Server(url, key_value))
+            jobs = connections.download_list(self.services.profiles)
+            return library_check.check(server, local, remote, self.catalog, activity=self.activity,
+                                       downloading=lambda path: connections.holding(path, jobs))
+        def done(result):
+            self.check_result = result
+            self.libraryResultsChanged.emit()
+            self.status = result['summary']
+        self.work(job,done,phase='Connecting to Jellyfin')
+
+    @Slot(str, str, 'QVariantList')
+    def prepareRequests(self, url, key, selected):
+        if self.busy or self.pending: return
+        gaps = self.check_result.get('gaps', [])
+        chosen = [gap for index, gap in enumerate(gaps) if index in selected]
+        if not chosen: return
+        try:
+            saved = self.services.profiles.get('Seerr')
+            server = (connections.Client(saved) if saved and not key and saved.url == url.strip()
+                      else library_check.Server(url, key, True))
+        except ValueError as exc:
+            self.toast.emit(str(exc))
+            return
+        self.pending = ('seerr', (server,chosen))
+        self.dialogRequested.emit({'kind':'confirm', 'action':'seerr', 'title':'Request seasons in Seerr',
+            'text':'Seerr requests entire seasons. Review the missing episodes below. Already requested or available seasons are skipped.',
+            'rows':[{'label':gap['title'], 'detail':gap['detail']} for gap in chosen], 'button':'Send requests'})
+
+    @Slot()
+    def compareDuplicates(self):
+        if self.busy or self.pending: return
+        self.duplicate_results = []
+        self.status = 'Checking duplicate copies…'
+        def job():
+            return duplicates.compare(self.previews, self.items,lambda text:None,activity=self.activity)
+        def done(result):
+            self.duplicate_results = result
+            self.status = f'{len(result)} duplicate groups checked.'
+        self.work(job,done,phase='Checking duplicate copies')
+
+    @Slot(int, int)
+    def prepareDuplicate(self, index, uid):
+        if self.busy or self.pending or self.active_sort or not 0 <= index < len(self.duplicate_results): return
+        copies = self.duplicate_results[index]['copies']
+        if uid not in [r['uid'] for r in copies]: return
+        ids = [r['uid'] for r in copies]
+        if not any(set(group)==set(ids) for group in duplicates.groups(self.items)):
+            self.toast.emit('The review changed. Compare these copies again.')
+            return
+        self.pending = ('duplicate', (ids,uid))
+        self.dialogRequested.emit({'kind':'confirm', 'action':'duplicate', 'title':'Keep this copy?',
+            'text':'Mark the other videos as rejected. You can choose their destination in Organize. Their sidecars stay in place.',
+            'rows':[{'label': 'Keep' if r['uid']==uid else 'Reject', 'detail': r['path']} for r in copies],
+            'button':'Mark rejects'})
+
+    @Slot()
+    def pauseSort(self):
+        if self.sort_running:
+            self.pause_sort.set()
+            self.status = 'Pausing after the current file group…'
+            self.stateChanged.emit()
+
+    @Slot()
+    def resumeSort(self):
+        if self.busy or self.pending or not self.active_sort: return
+        self.pending = ('sort', None)
+        self.dialogRequested.emit({'kind':'confirm', 'action':'sort', 'title':'Resume interrupted sort',
+            'text': self.active_sort + '. Continue the original plan, including its cleanup and reject choices.',
+            'rows':[], 'button':'Resume sort'})
+
+    @Slot()
+    def discardSort(self):
+        if self.busy or self.pending or not self.active_sort: return
+        self.pending = ('discard-sort', None)
+        self.dialogRequested.emit({'kind':'confirm', 'action':'discard-sort', 'title':'Discard saved sort?',
+            'text':'Completed changes stay in change history. Remaining files will need a new plan.',
+            'rows':[], 'button':'Discard plan'})
+
     @Slot(str)
     @Slot(str, str)
-    def prepareSort(self, scope, reject_mode='leave'):
+    def prepareSort(self, scope, reject_mode='leave', checked=None):
         if self.busy or reject_mode not in {'leave', 'folder', 'recycle'}:
+            return
+        if self.active_sort:
+            self.toast.emit('Resume or discard the saved sort first.')
             return
         if scope == 'all':
             ids = range(len(self.items))
@@ -1226,6 +1664,27 @@ class Controller(QObject):
             if output.exists() and not output.is_dir():
                 self.toast.emit('The library destination must be a folder.')
                 return
+            if checked is None and any(k in self.services.profiles for k in connections.MANAGERS):
+                proposed = [replace(m, managed_folder='') for m in items]
+                def inspect():
+                    notices = connections.attach_paths(proposed, self.services.profiles, output, self.options)
+                    return [m.managed_folder for m in proposed], notices
+                self.work(inspect, lambda result: self.prepareSort(scope, reject_mode, result),
+                          phase='Checking registered media folders')
+                return
+            if checked is not None:
+                folders, notices = checked
+                if len(items) != len(folders):
+                    self.toast.emit('The selection changed. Preview again.')
+                    return
+                for media, folder in zip(items, folders):
+                    media.managed_folder = folder
+                messages.extend(notices[:2])
+                if len(notices) > 2:
+                    messages.append(f"{len(notices)-2} more folder notes. Review the paths below.")
+            else:
+                for media in items:
+                    media.managed_folder = ''
             rows.extend({'label': m.source.name, 'detail': str(core.destination(m, output, self.options))}
                         for m in items)
             for media in items:
@@ -1272,8 +1731,10 @@ class Controller(QObject):
             button = 'Apply plan' if items else ('Move rejected files' if reject_root else 'Send to Recycle Bin')
         else:
             title = button = f'{mode} {file_label}'
+        if self.skip_move_checksums and ((items and mode == 'Move') or reject_root):
+            messages.append('Same-drive moves will use file details instead of checksums for restore checks.')
         self.pending = ('sort', (items, output, source, mode.lower(), self.options, self.auto_cleanup,
-                                 reject_paths, reject_root))
+                                 reject_paths, reject_root, self.skip_move_checksums))
         self.dialogRequested.emit({'kind': 'confirm', 'action': 'sort', 'title': title,
                                    'text': ' '.join(messages), 'rows': rows, 'button': button})
 
@@ -1288,16 +1749,19 @@ class Controller(QObject):
         if not file.moveToTrash():
             raise OSError('Could not send to the Recycle Bin: ' + file.errorString())
 
-    @staticmethod
-    def read_change_history():
+    def read_change_history(self):
         runs = {}
-        for path in core.change_journals():
+        journals = core.change_journals()
+        self.activity.phase('Reading change history',len(journals),unit='operations')
+        for path in journals:
+            self.activity.item(path.name)
             try:
                 changes = core.read_file_changes(path)
                 if changes:
                     runs[path.name] = (changes, '')
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 runs[path.name] = ([], 'This operation log could not be read.')
+            self.activity.advance()
         trails = core.file_trails({name: changes for name, (changes, _) in runs.items()})
         return runs, {f'{trail.key[0]}:{trail.key[1]}': trail for trail in reversed(trails)}
 
@@ -1307,7 +1771,7 @@ class Controller(QObject):
 
     @Slot()
     def loadChangeHistory(self):
-        self.work(self.read_change_history, self.update_change_history)
+        self.work(self.read_change_history, self.update_change_history,phase='Reading change history')
 
     @Property('QVariantList', notify=changeHistoryChanged)
     def changeHistory(self):
@@ -1407,7 +1871,7 @@ class Controller(QObject):
             for m in items: m.source=self.actual(m)
             def done(changes):
                 self.pending=(action,items); self.dialogRequested.emit({'kind':'confirm','action':action,'title':'Rename in current folders','text':'Media, matching subtitles and assets follow the selected preset. Existing files are preserved.','rows':[{'label':c.source.name,'detail':c.target.name+(' - '+c.error if c.error else '')} for c in changes],'button':'Rename files'})
-            self.work(lambda:core.plan_renames(items,self.options),done)
+            self.work(lambda:core.plan_renames(items,self.options,self.activity),done,phase='Previewing names')
         elif action=='cleanup':
             if not self.source or not Path(self.source).is_dir(): self.toast.emit('Choose a source folder first.'); return
             root=Path(self.source).resolve(); output=Path(self.output()).resolve() if self.output() else None; excluded=[output] if output and output!=root else [root/'Movies',root/'TV Shows']
@@ -1425,11 +1889,14 @@ class Controller(QObject):
                              'Sortrr preselects system junk and checksums. Archived files still use disk space.'),
                     'rows': rows, 'canRemoveEmpty': bool(possible_empty), 'button': 'Archive selected items',
                 })
-            self.work(lambda:core.plan_cleanup(root,excluded),done)
+            self.work(lambda:core.plan_cleanup(root,excluded,self.activity),done,phase='Inspecting source folders')
         elif action in {'undo','clear'}:
             self.pending=(action,None); self.dialogRequested.emit({'kind':'confirm','action':action,'title':'Undo last operation' if action=='undo' else 'Clear identification cache','text':'Restore unchanged moved, renamed and cleaned files; remove unchanged copies. Occupied paths are preserved.' if action=='undo' else 'Forget saved progress, matches, skips, reject marks, API responses, artwork and cached video previews. Media and file change history are preserved.','rows':[],'button':'Undo operation' if action=='undo' else 'Clear cache'})
     @Slot()
     def cancelPlan(self):
+        if self.pending and self.pending[0] == 'sort' and self.pending[1]:
+            for media in self.pending[1][0]:
+                media.managed_folder = ''
         self.pending = None
 
     @Slot(str,'QVariantList',bool)
@@ -1439,47 +1906,66 @@ class Controller(QObject):
             return
         if self.busy or not self.pending or self.pending[0]!=action: return
         payload=self.pending[1]; self.pending=None
+        if action == 'sort':
+            self.duplicate_results = []
+            self.connection_message = ""
+            self.connection_findings = []
+            self.connectionsChanged.emit()
+            self.check_result = {}
+            self.libraryResultsChanged.emit()
+            self.pause_sort.clear()
+            self.sort_running = True
         def job():
+            if action == 'repair-path':
+                return None, connections.repair(self.services.profiles, payload)
+            if action == 'seerr':
+                return None, library_check.submit(*payload,activity=self.activity)
+            if action == 'duplicate':
+                ids, keep = payload
+                decisions = []
+                for uid in ids:
+                    m = self.items[uid]
+                    stat = m.source.stat()
+                    if (stat.st_size,stat.st_mtime_ns)!=m.signature:
+                        raise ValueError('File changed. Scan again before marking rejects.')
+                    if uid != keep:
+                        decisions.append((uid,replace(m, chosen=None, status=core.REJECTED,
+                            runtime_check={}, candidates=m.candidates or [m.chosen])))
+                history = core.History()
+                with history.connect() as db:
+                    for uid, decision in decisions:
+                        if not history.save(decision, db=db):
+                            raise ValueError('File changed. Scan again before marking rejects.')
+                return None, f'Marked {len(decisions)} duplicate videos as rejected.', decisions
             if action == 'sort':
-                items, output, source, mode, options, auto_cleanup, reject_paths, reject_root = payload
-                journal = None
-                messages = []
-                if items:
-                    result, journal = core.sort_and_finish(
-                        items, output, source, mode, options, auto_cleanup,
-                        lambda text: self.invoke.emit(lambda text=text: self.progress(text)),
-                    )
-                    verb = 'Moved' if mode == 'move' else 'Copied'
-                    message = f"{verb} {result['sorted']} of {len(items)} planned files."
-                    if result['sorted'] < len(items):
-                        message += ' See Review files for individual outcomes.'
-                    if auto_cleanup:
-                        cleanup = result['cleanup']
-                        message += f" Archived {cleanup['files']} junk files and removed {cleanup['folders']} empty folders."
-                        if cleanup['skipped']:
-                            message += f" Skipped {len(cleanup['skipped'])} cleanup items."
-                        if result['warnings']:
-                            message += ' ' + ' '.join(result['warnings'])
-                    messages.append(message)
-                outcomes = []
-                if reject_paths:
-                    outcomes, journal = core.dispose_rejects(reject_paths, source, reject_root, self.recycle_file, journal)
-                    failures = [error for _, _, error in outcomes if error]
-                    action_label = 'Moved to the reject folder' if reject_root else 'Sent to the Recycle Bin'
-                    messages.append(f'{action_label}: {len(outcomes) - len(failures)} of {len(outcomes)} rejected files.')
-                    if failures:
-                        messages.append(f'{len(failures)} remain in place. First issue: {failures[0]}')
-                return journal, ' '.join(messages), outcomes
+                if 'qBittorrent' in self.services.profiles:
+                    self.verify_sort(payload)
+                result = sort_session.execute(payload, self.pause_sort, lambda text:None, self.recycle_file, self.activity)
+                if not self.pause_sort.is_set() and any(name in self.services.profiles for name in (*connections.SERVERS, 'Seerr')):
+                    try:
+                        verified = [m for m in result[3] if m.organized_path]
+                        findings = connections.audit(self.services.profiles, verified, self.activity)
+                    except (ValueError, OSError, KeyError, TypeError):
+                        findings = [dict(title='Availability check incomplete', detail='Retry in Connections.')]
+                    self.invoke.emit(lambda: self.show_connection_results(findings))
+                return result
+            if action == 'discard-sort':
+                sort_session.path().unlink(missing_ok=True)
+                return None, 'Saved sort discarded. Scan again to review the remaining files.'
             if action=='rename':
+                connections.ensure_idle((m.source for m in payload), self.services.profiles)
                 for m in payload: m.status='Ready'
-                count,journal=core.organize(payload,self.output() or self.source,mode='rename',options=self.options)
+                self.activity.phase('Renaming files',len(payload))
+                count,journal=core.organize(payload,self.output() or self.source,mode='rename',options=self.options,activity=self.activity)
                 return journal,f'Renamed {count} media files and matching companions.'
             if action=='cleanup':
-                result,journal=core.apply_cleanup(payload,set(Path(p) for p in paths),remove_empty)
+                connections.ensure_idle((Path(p) for p in paths), self.services.profiles)
+                result,journal=core.apply_cleanup(payload,set(Path(p) for p in paths),remove_empty,
+                                                  skip_move_checksums=self.skip_move_checksums,activity=self.activity)
                 return journal,f"Archived {result['files']} files; removed {result['folders']} empty folders; {len(result['skipped'])} skipped."
             if action == 'restore-original':
                 try:
-                    trail = core.restore_original_file(payload)
+                    trail = core.restore_original_file(payload,self.activity)
                 except (OSError, ValueError) as exc:
                     return None, f'Restore stopped. {exc}'
                 return None, f'Restored {Path(trail.original).name} to its original location.'
@@ -1497,7 +1983,7 @@ class Controller(QObject):
                         return None, 'No reversible changes in the latest operation. Open Change history to choose an older one.'
                 if journal is None:
                     return None, 'No operation to revert.'
-                count, skipped = core.revert_file_changes(journal, selected)
+                count, skipped = core.revert_file_changes(journal, selected,self.activity)
                 message = f'Reverted {count} of {count + len(skipped)} changes.'
                 if skipped:
                     message += f' Skipped {len(skipped)}. ' + (next(iter(skipped.values())) if action == 'undo'
@@ -1507,7 +1993,7 @@ class Controller(QObject):
             try:
                 core.History().clear()
                 self.catalog.clear_cache()
-                cache_storage.clear(cache_storage.root(core.DATA))
+                cache_storage.clear(cache_storage.root(core.DATA), self.activity)
             finally:
                 self.details_pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='sortrr-info')
             (core.DATA / 'progress.json').unlink(missing_ok=True)
@@ -1517,13 +2003,46 @@ class Controller(QObject):
             return None,'Cache cleared. Scan to identify files again.'
         def done(result):
             journal,text,*extra=result
+            if action == 'repair-path':
+                self.connection_findings = [r for r in self.connection_findings if (r.get('repair') or r.get('rescan')) != payload]
+                self.connection_message = text
+                self.connectionsChanged.emit()
+                self.toast.emit(text)
+            if action == 'seerr':
+                self.check_message = text
+                self.check_result = {**self.check_result, 'gaps': []}
+                self.libraryResultsChanged.emit()
+            if action == 'duplicate':
+                for uid, decision in extra[0]:
+                    self.items[uid] = decision
+                self.duplicate_results = [g for g in self.duplicate_results
+                                          if not any(r['uid']==payload[1] for r in g['copies'])]
+                self.epoch += 1
             if action == 'sort':
                 for media, target, error in extra[0]:
                     if not error:
                         media.status = core.REJECT_MOVED if target else core.REJECT_RECYCLED
                         media.organized_path = target
-            if action=='sort': self.last_sort=text
+            if action == 'sort':
+                for media in extra[1]:
+                    media.managed_folder = ''
+                if payload is None:
+                    rows = {core.History.key(m.source): m for m in extra[1]}
+                    rows.update({core.History.key(m.source): m for m, _, _ in extra[0]})
+                    for i, m in enumerate(self.items):
+                        if core.History.key(m.source) in rows:
+                            self.items[i] = rows[core.History.key(m.source)]
+                    self.epoch += 1
+                    self.selected.clear()
+                    self.model.reset(self.items)
+                if self.connection_message == "Checked after organizing":
+                    text += " See Connections for availability."
+                self.last_sort=text
+            if action == 'discard-sort':
+                self.active_sort = ''
+                self.last_sort = ''
             if action=='clear':
+                self.duplicate_results = []
                 self.saved_progress=None
                 self.thumbs.clear()
                 self.thumb_requested.clear()
@@ -1543,14 +2062,27 @@ class Controller(QObject):
                 errors.update(skipped)
             if action in {'revert', 'restore-original'}:
                 self.loadChangeHistory()
-        self.save(); self.work(job,done,mutation=action in {'sort','rename','cleanup','undo','revert','restore-original','clear'})
-    def progress(self,text): self.status=text; self.all_changed(); self.notify()
+        phases = {'sort':'Preparing sort', 'rename':'Preparing rename', 'cleanup':'Preparing cleanup',
+                  'undo':'Finding last operation', 'revert':'Checking change history',
+                  'restore-original':'Checking original file', 'clear':'Clearing cache',
+                  'seerr':'Checking Seerr', 'duplicate':'Saving duplicate decisions', 'discard-sort':'Discarding plan'}
+        self.save()
+        self.work(job,done,mutation=action in {'sort','discard-sort','rename','cleanup','undo','revert','restore-original','clear'},
+                  phase=phases[action])
+    def show_connection_results(self, findings):
+        self.connection_findings = findings
+        self.connection_message = 'Checked after organizing'
+        self.connectionsChanged.emit()
+
     @Slot(int)
     def openLocation(self,uid):
         if 0<=uid<len(self.items): QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.actual(self.items[uid]).parent)))
     @Slot(int)
     def openWizard(self,uid=-1):
         if self.busy or uid >= len(self.items):
+            return
+        if uid >= 0 and self.items[uid].status.startswith('Download'):
+            self.toast.emit('Wait for the download to finish, then scan again.')
             return
         if uid >= 0 and self.items[uid].status in {core.REJECT_MOVED, core.REJECT_RECYCLED}:
             return
@@ -1598,7 +2130,8 @@ class Controller(QObject):
             'searchOpen': draft.get('searchOpen'),
             'manualMode': draft.get('manualMode', (media.chosen or {}).get('provider') == 'Manual'),
             'kind': draft.get('kind', media.kind), 'season': draft.get('season', media.season if media.season is not None else 1),
-            'episode': draft.get('episode', media.episode or 1), 'candidates': candidates,
+            'episode': draft.get('episode', media.episode or 1),
+            'episodeEnd': draft.get('episodeEnd', media.episode_end or 0), 'candidates': candidates,
             'chosen': draft.get('chosen', selected) if candidates else -1, 'busy': False,
             'details': {}, 'poster': '', 'frame': '', 'metadata': [], 'timeline': [],
             'timelineLoading': True, 'previewIndex': -1,
@@ -1676,10 +2209,14 @@ class Controller(QObject):
 
         request_probe()
 
+    @Slot(str)
+    def copyPath(self, path):
+        if path:
+            QGuiApplication.clipboard().setText(path)
+
     @Slot()
     def copyWizardPath(self):
-        if self.w.get('path'):
-            QGuiApplication.clipboard().setText(self.w['path'])
+        self.copyPath(self.w.get('path', ''))
 
     @Slot(int)
     def previewWizardFrame(self, index):
@@ -1701,11 +2238,17 @@ class Controller(QObject):
             self.player.setPosition(self.w.pop('pendingSeek'))
 
     def draft(self):
-        if not self.w.get('complete') and 'uid' in self.w: self.wdrafts[self.w['uid']]={k:self.w.get(k) for k in ('query','year','kind','season','episode','candidates','chosen','searchOpen','manualMode')}
+        if not self.w.get('complete') and 'uid' in self.w: self.wdrafts[self.w['uid']]={k:self.w.get(k) for k in ('query','year','kind','season','episode','episodeEnd','candidates','chosen','searchOpen','manualMode')}
     @Slot(str,str,str,int,int)
-    def updateWizard(self,q,y,k,s,e):
+    @Slot(str,str,str,int,int,int)
+    def updateWizard(self,q,y,k,s,e,episode_end=None):
         if self.w.get('busy') or self.w.get('complete'): return
-        changed=self.w.get('kind')!=k; episode_changed=(self.w.get('season'),self.w.get('episode'))!=(s,e); self.w.update(query=q.strip(),year=y.strip(),kind=k,season=s,episode=e)
+        changed=self.w.get('kind')!=k
+        if episode_end is None:
+            episode_end=self.w.get('episodeEnd',0) if self.w.get('episode')==e else 0
+        if k!='TV' or episode_end<=e: episode_end=0
+        episode_changed=(self.w.get('season'),self.w.get('episode'),self.w.get('episodeEnd'))!=(s,e,episode_end)
+        self.w.update(query=q.strip(),year=y.strip(),kind=k,season=s,episode=e,episodeEnd=episode_end)
         if changed: self.w.update(candidates=[],details={},poster='',runtime='',chosen=-1); self.detail_generation+=1
         self.draft(); self.wizardChanged.emit()
         if not self.w.get('manualMode') and not changed and k=='TV' and episode_changed: self.chooseCandidate(self.w.get('chosen',-1))
@@ -1728,7 +2271,7 @@ class Controller(QObject):
     def chooseCandidate(self,index):
         candidates=self.w.get('candidates',[])
         if not 0<=index<len(candidates): return
-        self.w['chosen']=index; candidate=dict(candidates[index]); self.detail_generation+=1; generation=self.detail_generation; kind=self.w['kind']; season=self.w['season']; episode=self.w['episode']; path=self.items[self.w['uid']].source
+        self.w['chosen']=index; candidate=dict(candidates[index]); self.detail_generation+=1; generation=self.detail_generation; kind=self.w['kind']; season=self.w['season']; episode=self.w['episode']; episode_end=self.w.get('episodeEnd') or None; path=self.items[self.w['uid']].source
         self.w.update(runtime='Checking runtime...', runtimeResult={})
         self.w['details']={'title':candidate['title'],'info':core.entry_info_text(candidate),'provider':candidate.get('provider',''),'url':''}; self.w['poster']=''; self.w['detailLoading']=True; self.draft(); self.wizardChanged.emit()
         if self.detail_future: self.detail_future.cancel()
@@ -1749,11 +2292,11 @@ class Controller(QObject):
                 if generation==self.detail_generation and self.w.get('open'):
                     self.w['poster']=QUrl.fromLocalFile(str(poster)).toString() if poster else ''; self.wizardChanged.emit()
             self.invoke.emit(artwork)
-            result=self.measure_runtime(path,candidate,kind,season,episode)
+            result=self.measure_runtime(path,candidate,kind,season,episode,episode_end)
             def runtime_ready():
                 if generation==self.detail_generation and self.w.get('open'):
                     self.w['runtime']=result['label']
-                    self.w['runtimeResult']={**result,'key':runtime_key(candidate,kind,season if kind=='TV' else None,episode if kind=='TV' else None)}
+                    self.w['runtimeResult']={**result,'key':runtime_key(candidate,kind,season if kind=='TV' else None,episode if kind=='TV' else None,episode_end)}
                     self.wizardChanged.emit()
             self.invoke.emit(runtime_ready)
         self.detail_future=self.details_pool.submit(job)
@@ -1846,11 +2389,12 @@ class Controller(QObject):
         self.wizardChanged.emit()
 
     @Slot(int, str, str, str, int, int, result='QVariantMap')
-    def manualEntryPreview(self, uid, title, year, kind, season, episode):
+    @Slot(int, str, str, str, int, int, int, result='QVariantMap')
+    def manualEntryPreview(self, uid, title, year, kind, season, episode, episode_end=None):
         if not 0 <= uid < len(self.items):
             return {}
         try:
-            entry = core.build_manual_entry(self.items[uid], title, year, kind, season, episode)
+            entry = core.build_manual_entry(self.items[uid], title, year, kind, season, episode, episode_end)
             root = Path(self.output()).expanduser() if self.output() else Path('.')
             return {'path': str(core.destination(entry, root, self.options))}
         except ValueError as exc:
@@ -1863,17 +2407,18 @@ class Controller(QObject):
         media = self.items[self.w['uid']]
         query, year, kind = self.w['query'], self.w['year'], self.w['kind']
         season, episode = self.w['season'], self.w['episode']
+        episode_end = self.w.get('episodeEnd',0)
         manual = self.w.get('manualMode', False)
         try:
             if manual:
-                candidate = core.build_manual_entry(media, query, year, kind, season, episode).chosen
+                candidate = core.build_manual_entry(media, query, year, kind, season, episode, episode_end).chosen
             else:
                 index = self.w.get('chosen', -1)
                 candidates = self.w.get('candidates', [])
                 if not 0 <= index < len(candidates):
                     raise ValueError('Select a database result first.')
                 candidate = candidates[index]
-            core.resolve_manually(media, candidate, query, year, season, episode, kind)
+            core.resolve_manually(media, candidate, query, year, season, episode, kind, episode_end)
         except (ValueError, OSError, sqlite3.Error) as exc:
             self.w['message'] = str(exc)
             self.wizardChanged.emit()
@@ -1882,7 +2427,7 @@ class Controller(QObject):
         if manual:
             self.w.update(candidates=m.candidates, chosen=0)
         runtime=self.w.get('runtimeResult',{})
-        if runtime.get('key')==runtime_key(m.chosen,m.kind,m.season,m.episode) and runtime.get('status') in {'Matches','Differs'}:
+        if runtime.get('key')==runtime_key(m.chosen,m.kind,m.season,m.episode,m.episode_end) and runtime.get('status') in {'Matches','Differs'}:
             m.runtime_check=runtime
             try: core.History().save(m)
             except OSError: log.exception('Could not save runtime check')
@@ -1933,5 +2478,8 @@ class Controller(QObject):
     @Slot()
     def shutdown(self):
         if self.closed: return
+        self.pause_sort.set()
+        self.download_timer.stop()
+        self.mcp.close()
         self.watch.close()
         self.closed=True; self.player.stop(); self.player.setSource(QUrl()); self.previews.close(); self.ops.shutdown(wait=False,cancel_futures=True); self.details_pool.shutdown(wait=False,cancel_futures=True)

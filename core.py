@@ -1,5 +1,6 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import related_media
+from activity import TransferWriter
 import cache_storage
 import errno, threading, tempfile, math
 from concurrent.futures import ThreadPoolExecutor, Future, wait, FIRST_COMPLETED
@@ -18,7 +19,7 @@ DATA=data_directory()
 REJECTED = 'Rejected'
 REJECT_MOVED = 'Moved to reject folder'
 REJECT_RECYCLED = 'Sent to Recycle Bin'
-VIDEO={'.mkv','.mp4','.avi','.mov','.m4v','.wmv','.ts','.m2ts','.webm'}
+VIDEO={'.mkv','.mp4','.avi','.mov','.m4v','.wmv','.ts','.m2ts','.webm','.mpg','.mpeg','.ogv'}
 def clean(s):
     s=re.sub(r'[<>:"/\\|?*\x00-\x1f]',' ',str(s))
     s=re.sub(r'\s+',' ',s).strip(' .')[:140] or 'Untitled'
@@ -41,13 +42,39 @@ class Media:
     organized_path: Path|None=None
     runtime_check: dict=field(default_factory=dict)
     extras: list=field(default_factory=list)
+    episode_end: int|None=None
+    managed_folder: str = ""
+    @property
+    def episode_label(self):
+        if self.season is None or self.episode is None: return ''
+        label = f'S{self.season:02d}E{self.episode:02d}'
+        return label + (f'-E{self.episode_end:02d}' if self.episode_end else '')
+
+    @property
+    def episode_numbers(self):
+        if self.episode is None: return range(0)
+        return range(self.episode, (self.episode_end or self.episode) + 1)
+
     @property
     def kind(self): return 'TV' if self.season is not None else 'Movie'
 def parse(p):
     stem=re.sub(r'(?i)\{(?:tmdb|tvdb|imdb)(?:id)?[-=][^}]+\}',' ',p.stem)
     s=re.sub(r'\[([^]]*)\]',lambda match: '('+match[1]+')' if re.fullmatch(r'(?:19|20)\d{2}',match[1]) else ' ',stem.replace('_',' '))
-    e=re.search(r'(?i)\bS(\d{1,2})E(\d{1,3})\b|\b(\d{1,2})x(\d{1,3})\b',s)
-    unsupported=bool(re.search(r'(?i)E\d+[ ._-]*E\d|\d{4}[.-]\d{2}[.-]\d{2}|S\d+E\d+[- ]+(?:E)?\d+',s))
+    e=re.search(r'(?i)\bS(\d{1,2})[ .-]*E(\d{1,3})(?!\d)|\b(\d{1,2})x(\d{1,3})\b',s)
+    unsupported=bool(re.search(r'(?i)\d{4}[.-]\d{2}[.-]\d{2}',s))
+    episode_end=None
+    if e:
+        tail=s[e.end():]
+        span=re.match(r'(?i)(?:\s*-\s*(?:S(\d{1,2})[ .-]*)?E?|[ .]*E)(\d{1,3})(?!\w)',tail)
+        if span:
+            first, last=int(e[2] or e[4]), int(span[2])
+            if (span[1] and int(span[1])!=int(e[1] or e[3])) or not 1<=first<last or last-first>=100:
+                unsupported=True
+            else:
+                episode_end=last
+            tail=tail[span.end():]
+        if re.search(r'(?i)(?:S\d+[ .-]*E\d+|(?:^|[ .-])E\d+|^\s*-\s*\d{1,3}(?!\w))',tail):
+            unsupported=True
     title=s[:e.start()] if e else s
     years=list(re.finditer(r'(?<!\d)((?:19|20)\d{2})(?!\d)',title))
     y=next((v for v in reversed(years) if v.start()>0),None)
@@ -59,7 +86,7 @@ def parse(p):
     title=re.sub(r'^0[1-9]\s+|^\d{1,3}[.)_-]\s*','',title)
     title=re.sub(r'(?i)\s+-\s+(?:DUAL|MULTI)(?:\s.*)?$','',title).strip()
     st=p.stat()
-    return Media(p,title,year,int(e[1] or e[3]) if e else None,int(e[2] or e[4]) if e else None,status='Unsupported episode pattern' if unsupported else 'Waiting',signature=(st.st_size,st.st_mtime_ns),alternate_queries=alternates)
+    return Media(p,title,year,int(e[1] or e[3]) if e else None,int(e[2] or e[4]) if e else None,status='Unsupported episode pattern' if unsupported else 'Waiting',signature=(st.st_size,st.st_mtime_ns),alternate_queries=alternates,episode_end=episode_end)
 class History:
     """Persistent per-file decisions and completed-output manifests, separate from API cache."""
     def __init__(self):
@@ -83,15 +110,15 @@ class History:
     @staticmethod
     def snapshot(paths):
         return [(History.key(p), p.stat().st_size, p.stat().st_mtime_ns) for p in paths]
-    def save(self,m,path=None):
+    def save(self,m,path=None,db=None):
         if not (m.chosen or m.status in {'Choose match','No match','Episode needs review','Skipped by you',REJECTED,REJECT_MOVED} or m.status.startswith('Unsupported')): return
         path=Path(path or m.source)
         st=path.stat()
         # Do not attach a decision to a file changed while its lookup was running.
         if path==m.source and (st.st_size,st.st_mtime_ns)!=m.signature: return False
-        payload={k:getattr(m,k) for k in ('query','year','season','episode','candidates','chosen','status','alternate_queries','runtime_check')}
+        payload={k:getattr(m,k) for k in ('query','year','season','episode','episode_end','candidates','chosen','status','alternate_queries','runtime_check')}
         if m.chosen: payload['status']='Ready'
-        with self.connect() as db:
+        with (self.connect() if db is None else nullcontext(db)) as db:
             db.execute('INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?)',(self.key(path),st.st_size,st.st_mtime_ns,json.dumps(payload),self.provider(m),time.time()))
         return True
     def restore(self,m,library=None,mode='copy',options=None):
@@ -99,13 +126,16 @@ class History:
             row=db.execute('SELECT size,mtime,payload,provider,saved FROM files WHERE path=?',(self.key(m.source),)).fetchone()
         if not row or tuple(row[:2])!=m.signature: return False
         data=json.loads(row[2])
+        if data['status']=='Unsupported episode pattern' and m.status=='Waiting': return False
+        if m.episode_end and 'episode_end' not in data and data['status'] not in {'Skipped by you', REJECTED, REJECT_MOVED}:
+            return False
         permanent=bool(data['chosen']) or data['status'] in {'Skipped by you', REJECTED, REJECT_MOVED}
         if not permanent and (row[3]!=self.provider(m) or time.time()-row[4]>86400): return False
         for key,value in data.items(): setattr(m,key,value)
         m.cached=True
         if m.chosen and library:
             if self.key(m.source)==self.key(destination(m,library,options)):
-                m.status='Ready' if related_media.needs_sort(m,destination(m,library,options),options or SortOptions()) else 'Already organized'
+                m.status='Ready' if needs_sort(m,destination(m,library,options),options or SortOptions()) else 'Already organized'
             elif self.processed(m,library,mode,options): m.status='Previously copied' if mode=='copy' else 'Previously moved'
         return True
     @staticmethod
@@ -115,6 +145,7 @@ class History:
         default='title' if m.kind=='Movie' else 'season'
         key=mode if layout==default else mode+':'+m.kind+':'+layout
         if metadata_tag(m,options.id_style): key+=':ids:'+options.id_style
+        if options.direct_library: key+=':direct-library'
         if not options.rename_files: key+=':original-names'
         return key
     def completed(self,m,library,mode,inputs,pairs,options=None):
@@ -255,7 +286,7 @@ class Catalog:
         history=history or History()
         if forget: history.forget([m.source])
         fresh=parse(m.source)
-        for name in ('query','year','season','episode','candidates','chosen','status','signature','cached','alternate_queries'):
+        for name in ('query','year','season','episode','episode_end','candidates','chosen','status','signature','cached','alternate_queries'):
             setattr(m,name,getattr(fresh,name))
         try:
             with self.fresh(): self.identify(m)
@@ -301,7 +332,7 @@ class Catalog:
             except urllib.error.HTTPError as ex:
                 try:
                     if ex.code in {401,403} and host=='api.themoviedb.org':
-                        message='TMDb rejected the saved token. Update it in Movie database.'
+                        message='TMDb rejected the saved token. In Settings, select Manage token, save a new token, then scan again.'
                         self.limiter.block(host,message)
                         raise DatabaseSetupRequired(message) from ex
                     if ex.code==429:
@@ -329,7 +360,7 @@ class Catalog:
             cs=[{'title':r['show']['name'],'year':(r['show'].get('premiered') or '')[:4],'id':r['show']['id'],'provider':'TVmaze','external_ids':r['show'].get('externals') or {}} for r in rows]
         else:
             if not os.environ.get('SORTRR_TMDB_TOKEN','').strip():
-                raise DatabaseSetupRequired('Connect TMDb using Movie database before identifying movies.')
+                raise DatabaseSetupRequired('On Source, select Connect TMDb and save your TMDb API Read Access Token to identify movies.')
             rows=[]
             queries=[m.query]+m.alternate_queries
             if re.match(r'^\d{3} to ',m.query,re.I): queries.append(m.query[0]+':'+m.query[1:])
@@ -399,7 +430,7 @@ class Catalog:
             data=self.get(f'https://api.tvmaze.com/shows/{identity}')
             return {**data,'provider':'TVmaze','entry_url':f'https://www.tvmaze.com/shows/{identity}'}
         return {**c,'provider':provider,'entry_url':''}
-    def expected_runtime(self,candidate,kind='Movie',season=None,episode=None):
+    def expected_runtime(self,candidate,kind='Movie',season=None,episode=None,episode_end=None):
         """Return seconds for the exact movie or episode; never substitute a series average."""
         if candidate.get('provider') == 'Manual':
             return None
@@ -408,6 +439,15 @@ class Catalog:
         if kind == 'TV':
             if season is None or episode is None:
                 return None
+            if episode_end:
+                parts = [self.episode_details(candidate,season,n) for n in range(episode,episode_end+1)]
+                # Some providers repeat the whole broadcast runtime for each segment.
+                dates = [part.get('airdate') or part.get('air_date') for part in parts]
+                if all(dates) and len(set(dates)) != len(dates): return None
+                values = [part.get('runtime') for part in parts]
+                if any(not isinstance(v,(int,float)) or isinstance(v,bool) or not math.isfinite(v) or v<=0 for v in values):
+                    return None
+                return sum(values)*60
             data = self.episode_details(candidate, season, episode)
         else:
             data = self.entry_details(candidate, kind)
@@ -419,7 +459,8 @@ class Catalog:
         if cs and cs[0]['score']>=.97 and (len(cs)==1 or cs[0]['score']-cs[1]['score']>=.12):
             if m.kind=='TV':
                 es=self.get(f"https://api.tvmaze.com/shows/{cs[0]['id']}/episodes?specials=1")
-                if not any(e['season']==m.season and e['number']==m.episode for e in es): m.status='Episode needs review'; return
+                available={e['number'] for e in es if e['season']==m.season}
+                if not set(m.episode_numbers)<=available: m.status='Episode needs review'; return
             m.chosen=cs[0]; m.status='Ready'
         else: m.status='Choose match' if cs else 'No match'
 IDENTIFICATION_WORKERS=12
@@ -483,11 +524,12 @@ class SortOptions:
     show_layout: str='season'
     id_style: str='none'
     rename_files: bool=True
+    direct_library: bool=False
     def __post_init__(self):
-        if not isinstance(self.rename_files,bool): raise ValueError('Invalid rename option')
+        if not isinstance(self.rename_files,bool) or not isinstance(self.direct_library,bool): raise ValueError('Invalid layout option')
         if self.movie_layout not in MOVIE_LAYOUTS.values() or self.show_layout not in SHOW_LAYOUTS.values() or self.id_style not in ('none','plex','jellyfin','emby'):
             raise ValueError('Unknown folder layout')
-    def to_dict(self): return {'movie_layout':self.movie_layout,'show_layout':self.show_layout,'id_style':self.id_style,'rename_files':self.rename_files}
+    def to_dict(self): return {'movie_layout':self.movie_layout,'show_layout':self.show_layout,'id_style':self.id_style,'rename_files':self.rename_files,'direct_library':self.direct_library}
 
 ID_STYLES={'No database IDs':'none','Plex IDs':'plex','Jellyfin IDs':'jellyfin','Emby IDs':'emby'}
 
@@ -549,16 +591,30 @@ def destination(m,library,options=None):
     name=clean(name)
     tagged=tagged_name(name,metadata_tag(m,options.id_style))
     if m.kind=='TV':
-        folder=Path(library)/'TV Shows'/tagged
-        if options.show_layout=='season': folder/=f'Season {m.season:02d}'
-        return folder/(f'{name} - S{m.season:02d}E{m.episode:02d}{m.source.suffix.lower()}' if options.rename_files else m.source.name)
-    folder=Path(library)/'Movies'
+        folder=Path(library)/tagged if options.direct_library else Path(library)/'TV Shows'/tagged
+        if m.managed_folder:
+            folder = Path(m.managed_folder)
+            if not folder.is_relative_to(Path(library)) or '..' in folder.parts:
+                raise ValueError('Managed folder is outside the library.')
+        if options.show_layout=='season':
+            padded=folder/f'Season {m.season:02d}'
+            existing=folder/f'Season {m.season}'
+            if (options.direct_library or m.managed_folder) and existing!=padded and existing.is_dir() and not padded.exists() and not is_link(existing):
+                folder=existing
+            else:
+                folder=padded
+        return folder/(f'{name} - {m.episode_label}{m.source.suffix.lower()}' if options.rename_files else m.source.name)
+    folder=Path(library) if options.direct_library else Path(library)/'Movies'
     if options.movie_layout=='year': folder/=year if re.fullmatch(r'\d{4}',year) else 'Unknown Year'
     elif options.movie_layout=='letter':
         initial=norm(title)[:1].upper()
         folder/=initial if initial and 'A'<=initial<='Z' else '#'
     if options.movie_layout=='year_first': folder/=tagged_name(clean((year+' - ' if year else '')+title),metadata_tag(m,options.id_style))
     else: folder/=tagged
+    if m.managed_folder:
+        folder = Path(m.managed_folder)
+        if not folder.is_relative_to(Path(library)) or '..' in folder.parts:
+            raise ValueError('Managed folder is outside the library.')
     return folder/(tagged+m.source.suffix.lower() if options.rename_files else m.source.name)
 
 VIEW_SORT_FIELDS={'Source name':'file','Title':'match','Type':'kind','Year':'year','Season':'season','Episode':'episode','Status':'status'}
@@ -585,11 +641,48 @@ def sorted_media_indices(items,field='file',descending=False,media_filter='All m
     # Numeric seasons/episodes sort numerically; missing values always go last.
     return [i for v,name,i in sorted(known,reverse=descending)]+unknown
 
-def digest(p):
+def digest(p, activity=None, label='Checking checksum', display_name=None):
     h=hashlib.sha256()
     with p.open('rb') as f:
-        for b in iter(lambda:f.read(4194304),b''): h.update(b)
+        if activity:
+            activity.item(display_name or p.name, label, os.fstat(f.fileno()).st_size)
+        for b in iter(lambda:f.read(4194304),b''):
+            h.update(b)
+            if activity: activity.transferred(f.tell())
     return h.hexdigest()
+def nested_subtitles(source, target):
+    # Only use a folder or filename explicitly tied to this video.
+    languages={'english':'en','spanish':'es','french':'fr','german':'de','italian':'it',
+               'portuguese':'pt','japanese':'ja','chinese':'zh','korean':'ko'}
+    for name in ('Subs','Subtitles'):
+        folder=source.parent/name
+        if not folder.is_dir() or is_link(folder): continue
+        if source.stem in ('.','..'): continue
+        named=folder/source.stem
+        for directory in (folder,named):
+            if not directory.is_dir() or is_link(directory): continue
+            for path in sorted(directory.iterdir()):
+                ext=path.suffix.lower()
+                if ext not in {'.srt','.ass','.ssa','.vtt','.sub','.idx'} or not path.is_file() or is_link(path): continue
+                if path.stem==source.stem or (path.name.startswith(source.stem+'.') and
+                        re.fullmatch(r'(?:[a-zA-Z]{2,3}|forced|sdh|hi|default|track\d+)(?:\.(?:[a-zA-Z]{2,3}|forced|sdh|hi|default|track\d+))*',
+                                     path.stem[len(source.stem)+1:])):
+                    suffix=path.name[len(source.stem):]
+                elif directory==named:
+                    track=re.fullmatch(r'(?:(\d{1,3})[ _.-]+)?([a-z]{2,3}|'+ '|'.join(languages)+r')(?:[ _.-]+(forced|sdh|hi))?',path.stem.casefold())
+                    if not track: continue
+                    number,language,flag=track.groups()
+                    suffix=(f'.track{int(number):02d}' if number else '')+'.'+languages.get(language,language)
+                    suffix+=('.'+flag if flag else '')+ext
+                else:
+                    continue
+                yield path,target.with_name(target.stem+suffix)
+
+def needs_sort(media, target, options):
+    return related_media.needs_sort(media,target,options) or any(
+        source.resolve()!=dest.resolve() for source,dest in nested_subtitles(media.source,target))
+
+
 def companions(m,target,include_assets=False,include_extras=True,options=None):
     pairs=[(m.source,target)]
     extensions={'.srt','.ass','.ssa','.vtt','.sub','.idx'}
@@ -603,6 +696,7 @@ def companions(m,target,include_assets=False,include_extras=True,options=None):
         if match:
             suffix=p.name[len(m.source.stem):]
             pairs.append((p,target.with_name(target.stem+suffix)))
+    pairs.extend(nested_subtitles(m.source,target))
     if include_extras:
         for source, destination_path in related_media.targets(m, target, options or SortOptions()):
             extra_media = replace(m, source=source, extras=[])
@@ -612,12 +706,67 @@ def companions(m,target,include_assets=False,include_extras=True,options=None):
 def move_no_replace(src, dst):
     # Windows rename fails if the destination exists. Never use os.replace.
     if os.name == 'nt':
-        os.rename(src, dst)
+        for delay in (0.2, 0.5, 1.0, None):
+            try:
+                os.rename(src, dst)
+                return
+            except OSError as exc:
+                if delay is None or getattr(exc, 'winerror', None) not in (32, 33):
+                    raise
+                time.sleep(delay)
     else:
         os.link(src, dst)
         src.unlink()
 
-def organize(items,library,report=lambda s:None,mode='copy',options=None,journal=None):
+def file_identity(stat):
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+
+
+def same_volume(source, target, stat):
+    # A matching drive letter alone is insufficient for mounted folders and network shares.
+    if not stat.st_ino or not stat.st_dev or source.anchor.casefold() != target.anchor.casefold():
+        return False
+    try:
+        return stat.st_dev == target.parent.stat().st_dev
+    except OSError:
+        return False
+
+
+def recorded_move(log, source, target, record, before, skip_move_checksums=False, activity=None):
+    identity = file_identity(before)
+    fast = skip_move_checksums and same_volume(source, target, before)
+    if fast:
+        if activity: activity.item(source.name, 'Moving on the same drive')
+        record['move_signature'] = identity
+        write_record(log, {**record, 'event': 'intent'})
+        if file_identity(source.stat()) != identity:
+            raise ValueError('Source changed during verification')
+        try:
+            move_no_replace(source, target)
+        except OSError as exc:
+            # A server can report the same device for two different filesystems.
+            if record['mode'] != 'reject' or (exc.errno != errno.EXDEV and getattr(exc, 'winerror', None) != 17):
+                raise
+            record.pop('move_signature')
+        else:
+            write_record(log, {**record, 'event': 'complete'})
+            return
+
+    record['sha256'] = digest(source, activity, 'Checking checksum before move')
+    if file_identity(source.stat()) != identity:
+        raise ValueError('Source changed during verification')
+    if before.st_ino and before.st_dev and record['mode'] != 'reject':
+        record['move_signature'] = identity
+    write_record(log, {**record, 'event': 'intent'})
+    if activity: activity.item(source.name, 'Renaming' if record['mode']=='rename' else 'Moving')
+    if record['mode'] == 'reject':
+        move_reject_file(source, target, record['sha256'], activity)
+    else:
+        move_no_replace(source, target)
+    write_record(log, {**record, 'event': 'complete'})
+
+
+def organize(items,library,report=lambda s:None,mode='copy',options=None,journal=None,*,skip_move_checksums=False,checkpoint=None,paused=lambda:False,activity=None):
     options=options or SortOptions()
     if mode=='rename': options=replace(options,rename_files=True)
     if mode not in {'copy', 'move', 'rename'}: raise ValueError('Unknown organization mode')
@@ -626,7 +775,9 @@ def organize(items,library,report=lambda s:None,mode='copy',options=None,journal
     journal=Path(journal) if shared else DATA/f'run-{time.time_ns()}.jsonl'; count=0
     with journal.open('a' if shared else 'x',encoding='utf-8') as log:
         for m in items:
+            if paused(): break
             if not m.chosen or m.status!='Ready': continue
+            if activity: activity.item(m.source.name, 'Checking destination and related files')
             try:
                 st=m.source.stat()
                 if (st.st_size,st.st_mtime_ns)!=m.signature: raise ValueError('Source changed; scan again')
@@ -634,10 +785,12 @@ def organize(items,library,report=lambda s:None,mode='copy',options=None,journal
                 if mode=='rename':
                     source_boundary(m.source,m.source.parent.resolve())
                     target=m.source.with_name(target.name)
-                if m.source.resolve() == target.resolve() and (mode == 'rename' or not related_media.needs_sort(m,target,options)):
+                if m.source.resolve() == target.resolve() and (mode == 'rename' or not needs_sort(m,target,options)):
                     m.organized_path=target
                     m.status = 'Already organized'
-                    report(m.status)
+                    if activity: activity.advance()
+                    if checkpoint: checkpoint(log,m)
+                    else: report(m.status)
                     continue
                 pairs=companions(m,target,include_assets=mode=='rename' or options.rename_files,
                                  include_extras=mode!='rename',options=options)
@@ -654,7 +807,9 @@ def organize(items,library,report=lambda s:None,mode='copy',options=None,journal
                 if all(src.resolve()==dst.resolve() or history.key(dst) in reusable for src,dst in pairs):
                     m.organized_path=target
                     m.status='Already organized'
-                    report(m.status)
+                    if activity: activity.advance()
+                    if checkpoint: checkpoint(log,m)
+                    else: report(m.status)
                     continue
                 for src,dst in pairs:
                     if src.resolve()==dst.resolve() or history.key(dst) in reusable: continue
@@ -674,30 +829,36 @@ def organize(items,library,report=lambda s:None,mode='copy',options=None,journal
                     rec={'source':str(src.resolve()),'target':str(dst.resolve()),'event':'intent','mode':mode}
                     if mode=='rename': rec['root']=str(m.source.parent.resolve())
                     if mode in {'move','rename'}:
-                        before = src.stat()
-                        checksum = digest(src)
-                        after = src.stat()
-                        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                            raise ValueError('Source changed during verification')
-                        rec['sha256'] = checksum
-                        log.write(json.dumps(rec)+'\n'); log.flush(); os.fsync(log.fileno())
-                        move_no_replace(src, dst)
-                        log.write(json.dumps({**rec, 'event':'complete'})+'\n'); log.flush(); os.fsync(log.fileno())
+                        recorded_move(log, src, dst, rec, current, skip_move_checksums and mode == 'move', activity)
                         continue
-                    log.write(json.dumps(rec)+'\n'); log.flush(); os.fsync(log.fileno())
-                    created=False
+                    # A resumable copy becomes visible only once it has been verified.
+                    staging = dst.parent / f'.sortrr-{os.urandom(16).hex()}.partial' if checkpoint else dst
+                    created = False
                     try:
-                        with dst.open('xb') as out:
-                            created=True
-                            with src.open('rb') as inp: shutil.copyfileobj(inp,out,4194304)
-                            out.flush(); os.fsync(out.fileno())
-                        checksum=digest(dst)
-                        if checksum!=digest(src): raise IOError('Copy verification failed')
-                        shutil.copystat(src,dst)
-                        log.write(json.dumps({**rec,'event':'complete','sha256':checksum})+'\n'); log.flush(); os.fsync(log.fileno())
+                        if checkpoint:
+                            write_record(log, {**rec, 'event':'staging', 'partial':str(staging)})
+                        else:
+                            write_record(log,rec)
+                        with staging.open('xb') as out:
+                            created = True
+                            if activity: activity.item(src.name, 'Copying', current.st_size)
+                            with src.open('rb') as inp:
+                                shutil.copyfileobj(inp, TransferWriter(out, activity) if activity else out, 4194304)
+                            out.flush()
+                            os.fsync(out.fileno())
+                        checksum = digest(staging, activity, 'Verifying copy', src.name)
+                        if checksum != digest(src, activity, 'Verifying original') or file_identity(src.stat()) != file_identity(current):
+                            raise IOError('Copy verification failed')
+                        shutil.copystat(src,staging)
+                        if checkpoint:
+                            write_record(log, {**rec,'sha256':checksum})
+                            move_no_replace(staging,dst)
+                            created = False
+                        write_record(log, {**rec,'event':'complete','sha256':checksum})
                     except Exception:
-                        if created: dst.unlink(missing_ok=True)
+                        if created: staging.unlink(missing_ok=True)
                         raise
+                if activity: activity.item(m.source.name, 'Saving change history')
                 history.completed(m,library,mode,inputs,pairs,options)
                 if mode in {'move','rename'}:
                     destinations = dict(related_media.targets(m,target,options))
@@ -709,7 +870,9 @@ def organize(items,library,report=lambda s:None,mode='copy',options=None,journal
                 m.organized_path=target
                 m.status='Renamed' if mode=='rename' else ('Moved' if mode=='move' else 'Copied'); count+=1
             except Exception as ex: m.status='Skipped: '+str(ex)
-            report(m.status)
+            if activity: activity.advance(m.status.startswith('Skipped:'))
+            if checkpoint: checkpoint(log,m)
+            else: report(m.status)
     return count,journal
 def journal_records(journal):
     records=[]; lines=Path(journal).read_text(encoding='utf-8').splitlines()
@@ -757,14 +920,15 @@ def read_file_changes(journal):
         elif event in {'intent', 'complete'} and record.get('mode') in CHANGE_LABELS:
             key = record['mode'], record['source'], record['target']
             if event == 'intent':
-                pending[key] = index
+                # A rejected rename may retry as a verified cross-volume move.
+                index = pending.setdefault(key, index)
             else:
                 index = pending.pop(key, index)
             entries[index] = record
     return [
         FileChange(index, record, index in reverted)
         for index, record in entries.items()
-        if record['event'] == 'complete' or record['mode'] not in {'copy', 'recycle'}
+        if record['event'] == 'complete' or record['mode'] not in {'copy', 'recycle'} or record.get('sha256')
     ]
 
 
@@ -792,18 +956,18 @@ def change_restore_paths(record):
     return original, target
 
 
-def verify_change_file(path, expected):
+def verify_change_file(path, expected, activity=None):
     if not path.is_file():
         raise ValueError(f'Recorded file is missing or is no longer a file: {path}')
     before = path.stat()
-    checksum = digest(path)
+    checksum = digest(path, activity, 'Verifying before restore')
     after = path.stat()
     if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino) or checksum != expected:
         raise ValueError(f'The file changed since Sortrr recorded it: {path}')
     return checksum
 
 
-def restore_file_change(record):
+def restore_file_change(record, activity=None):
     mode = record['mode']
     original, target = change_restore_paths(record)
     if mode != 'copy' and original.exists():
@@ -811,13 +975,21 @@ def restore_file_change(record):
     if mode == 'rmdir':
         original.mkdir(parents=True, exist_ok=False)
         return
-    checksum = verify_change_file(target, record.get('sha256'))
+    checksum = record.get('sha256')
+    if checksum:
+        verify_change_file(target, checksum, activity)
+    elif record['mode'] in {'move', 'reject', 'cleanup'} and record.get('move_signature'):
+        if file_identity(target.stat()) != record['move_signature']:
+            raise ValueError(f'The file changed since Sortrr recorded it: {target}')
+    else:
+        raise ValueError('Missing file verification data.')
+    if activity: activity.item(target.name, 'Restoring original location')
     if mode == 'copy':
         target.unlink()
     else:
         original.parent.mkdir(parents=True, exist_ok=True)
-        if mode == 'reject':
-            move_reject_file(target, original, checksum)
+        if mode == 'reject' and checksum:
+            move_reject_file(target, original, checksum, activity)
         else:
             move_no_replace(target, original)
 
@@ -836,7 +1008,7 @@ def repair_journal_tail(journal):
                 raw.write(b'\n')
 
 
-def revert_file_changes(journal, selected=None):
+def revert_file_changes(journal, selected=None, activity=None):
     """Restore a run or selected entries, protecting paths claimed by newer changes."""
     journal = Path(journal)
     changes = read_file_changes(journal)
@@ -851,7 +1023,9 @@ def revert_file_changes(journal, selected=None):
 
     restored = 0
     skipped = {}
-    if not any(change.reversible and (selected is None or change.index in selected) for change in changes):
+    total = sum(change.reversible and (selected is None or change.index in selected) for change in changes)
+    if activity: activity.phase('Reverting changes', total, unit='changes')
+    if not total:
         return restored, skipped
 
     repair_journal_tail(journal)
@@ -865,13 +1039,15 @@ def revert_file_changes(journal, selected=None):
             try:
                 if protected.intersection(change.paths):
                     raise ValueError('Revert the newer change affecting this path first.')
-                restore_file_change(change.record)
+                if activity: activity.item(Path(change.record['target']).name, 'Checking change history')
+                restore_file_change(change.record, activity)
             except (OSError, ValueError) as exc:
                 skipped[change.index] = str(exc)
                 protected.update(change.paths)
             else:
                 write_record(log, {'event': 'reverted', 'change': change.index})
                 restored += 1
+            if activity: activity.advance(change.index in skipped)
     return restored, skipped
 
 
@@ -900,6 +1076,12 @@ class FileTrail:
         return not self.unavailable and all(change.reversible for _, change in self.steps)
 
 
+def same_recorded_file(first, second):
+    if first.get('sha256') and second.get('sha256'):
+        return first['sha256'] == second['sha256']
+    return bool(first.get('move_signature') and first['move_signature'] == second.get('move_signature'))
+
+
 def file_trails(runs):
     """Follow recorded occupants in time order. A copy starts a separate branch."""
     trails = []
@@ -914,12 +1096,12 @@ def file_trails(runs):
             target = os.path.normcase(record['target'])
             if change.reverted:
                 prior = occupants.get(source)
-                if mode != 'copy' and prior and record.get('sha256') == prior.steps[-1][1].record.get('sha256'):
+                if mode != 'copy' and prior and same_recorded_file(record, prior.steps[-1][1].record):
                     prior.aliases.add(record['target'])
                 trails.append(FileTrail([(journal, change)], 'Reverted', {record['source'], record['target']}))
                 continue
             trail = occupants.pop(source, None) if mode != 'copy' else None
-            if trail and mode != 'recycle' and record.get('sha256') != trail.steps[-1][1].record.get('sha256'):
+            if trail and mode != 'recycle' and not same_recorded_file(record, trail.steps[-1][1].record):
                 trail.unavailable = 'A later change recorded different file contents.'
                 trail = None
             if trail is None:
@@ -937,16 +1119,16 @@ def file_trails(runs):
     return trails
 
 
-def verify_copy_original(record):
+def verify_copy_original(record, activity=None):
     original = Path(record['source'])
     source_boundary(original, Path(original.anchor))
     try:
-        verify_change_file(original, record['sha256'])
+        verify_change_file(original, record['sha256'], activity)
     except (OSError, ValueError) as exc:
         raise ValueError('The original copy source must be present and unchanged before Sortrr can remove its copy.') from exc
 
 
-def preflight_original_restore(trail, runs):
+def preflight_original_restore(trail, runs, activity=None):
     selected = {(journal, change.index) for journal, change in trail.steps}
     protected = set()
     for journal, changes in runs.items():
@@ -979,10 +1161,10 @@ def preflight_original_restore(trail, runs):
             occupied[original_key] = True
     first = trail.steps[0][1].record
     if first['mode'] == 'copy':
-        verify_copy_original(first)
+        verify_copy_original(first, activity)
 
 
-def restore_original_file(expected_steps):
+def restore_original_file(expected_steps, activity=None):
     """Reverse one verified trail under the caller's file-operation lock."""
     runs = {path.name: read_file_changes(path) for path in change_journals()}
     expected_steps = tuple(expected_steps)
@@ -991,7 +1173,8 @@ def restore_original_file(expected_steps):
     trail = next((t for t in file_trails(runs) if t.key == expected_steps[0]), None)
     if not trail or not trail.can_restore or tuple((name, c.index) for name, c in trail.steps) != expected_steps:
         raise ValueError('This file history changed. Search again and review the updated paths.')
-    preflight_original_restore(trail, runs)
+    if activity: activity.phase('Checking original file', len(trail.steps), unit='changes')
+    preflight_original_restore(trail, runs, activity)
 
     for name in dict.fromkeys(name for name, _ in trail.steps):
         repair_journal_tail(DATA / name)
@@ -1000,10 +1183,11 @@ def restore_original_file(expected_steps):
         for name, change in reversed(trail.steps):
             with (DATA / name).open('a', encoding='utf-8') as log:
                 if change.record['mode'] == 'copy':
-                    verify_copy_original(change.record)
-                restore_file_change(change.record)
+                    verify_copy_original(change.record, activity)
+                restore_file_change(change.record, activity)
                 write_record(log, {'event': 'reverted', 'change': change.index})
                 restored += 1
+                if activity: activity.advance()
     except (OSError, ValueError) as exc:
         if restored:
             raise ValueError(f'Reverted {restored} of {len(trail.steps)} changes before stopping. {exc}') from exc
@@ -1020,11 +1204,15 @@ class RenameChange:
     target: Path
     error: str=''
 
-def plan_renames(items,options=None):
+def plan_renames(items,options=None,activity=None):
     options=replace(options or SortOptions(),rename_files=True)
     changes=[]; targets=set()
+    if activity: activity.phase('Previewing names',len(items))
     for m in items:
-        if not m.chosen: continue
+        if activity: activity.item(m.source.name)
+        if not m.chosen:
+            if activity: activity.advance(True)
+            continue
         try:
             st=m.source.stat()
             if (st.st_size,st.st_mtime_ns)!=m.signature: raise ValueError('Source changed; scan again')
@@ -1036,6 +1224,7 @@ def plan_renames(items,options=None):
                 else: error=''
                 targets.add(History.key(dst)); changes.append(RenameChange(src,dst,error))
         except (OSError,ValueError) as exc: changes.append(RenameChange(m.source,m.source,str(exc)))
+        if activity: activity.advance()
     return changes
 
 def is_link(path):
@@ -1087,7 +1276,7 @@ def cleanup_category(path):
     if suffix in VIDEO and (re.search(r'(?i)(?:^|[ ._-])sample(?:[ ._-]|$)',path.stem) or path.parent.name.casefold() in {'sample','samples'}): return 'Samples'
     return None
 
-def plan_cleanup(source,excluded=()):
+def plan_cleanup(source,excluded=(),activity=None):
     source=Path(source)
     if is_link(source): raise ValueError('Choose a source folder that is not a link or junction')
     root=source.resolve()
@@ -1097,10 +1286,12 @@ def plan_cleanup(source,excluded=()):
         resolved=path.resolve()
         return any(resolved.is_relative_to(p) for p in protected)
     files=[]; contents={}
+    if activity: activity.phase('Inspecting source folders',unit='folders')
     if protected_path(root): return CleanupPlan(root,files,contents)
     def onerror(error): raise error
     for folder,dirs,names in os.walk(root,followlinks=False,onerror=onerror):
         parent=Path(folder)
+        if activity: activity.item(parent)
         # Retain excluded children in the inventory so their parent cannot appear empty.
         entries=[parent/name for name in dirs+names]
         contents[parent]=tuple(entries)
@@ -1113,6 +1304,7 @@ def plan_cleanup(source,excluded=()):
             if category:
                 st=path.stat()
                 files.append(CleanupItem(path,category,(st.st_size,st.st_mtime_ns),category in {'System junk','Checksums'}))
+        if activity: activity.advance()
     return CleanupPlan(root,files,contents)
 
 def cleanup_empty_folders(plan,selected):
@@ -1122,7 +1314,7 @@ def cleanup_empty_folders(plan,selected):
         if all(p in selected or p in empty for p in plan.contents[folder]): empty.add(folder)
     return sorted(empty,key=lambda p:len(p.parts),reverse=True)
 
-def apply_cleanup(plan,selected,remove_empty=True,report=lambda text:None,journal=None):
+def apply_cleanup(plan,selected,remove_empty=True,report=lambda text:None,journal=None,*,skip_move_checksums=False,activity=None):
     known={item.path:item for item in plan.files}
     selected={Path(p) for p in selected}
     if not selected<=known.keys(): raise ValueError('Cleanup selection contains unreviewed paths')
@@ -1135,25 +1327,35 @@ def apply_cleanup(plan,selected,remove_empty=True,report=lambda text:None,journa
     with journal.open('a' if shared else 'x',encoding='utf-8') as log:
         def record(data):
             log.write(json.dumps(data)+'\n'); log.flush(); os.fsync(log.fileno())
+        if activity: activity.phase('Archiving source files',len(selected))
         for src in sorted(selected):
+            if activity: activity.item(src.name,'Checking source')
             dst=vault/src.relative_to(root)
+            skipped=False
             try:
                 source_boundary(src,root); source_boundary(dst,root)
                 item=known[src]; st=src.stat()
                 if (st.st_size,st.st_mtime_ns)!=item.signature: raise ValueError('Changed since preview')
-                checksum=digest(src); after=src.stat()
-                if (after.st_size,after.st_mtime_ns)!=item.signature: raise ValueError('Changed during verification')
                 dst.parent.mkdir(parents=True,exist_ok=True)
                 source_boundary(dst,root)
-                rec={'source':str(src),'target':str(dst),'mode':'cleanup','event':'intent','sha256':checksum,'root':str(root)}
-                record(rec); move_no_replace(src,dst); record({**rec,'event':'complete'})
+                marker=source_boundary(vault.parent/'.ignore',root)
+                if not marker.exists():
+                    marker.touch(exist_ok=False)
+                rec={'source':str(src),'target':str(dst),'mode':'cleanup','root':str(root)}
+                recorded_move(log,src,dst,rec,st,skip_move_checksums,activity)
                 result['files']+=1
                 report('Removed from source: '+src.name)
             except (OSError,ValueError) as exc:
+                skipped=True
                 result['skipped'].append(str(src)+': '+str(exc))
                 record({'source':str(src),'target':str(dst),'mode':'cleanup','event':'skip','reason':str(exc)})
+            if activity: activity.advance(skipped)
         if remove_empty:
-            for folder in cleanup_empty_folders(plan,selected):
+            folders = cleanup_empty_folders(plan,selected)
+            if activity: activity.phase('Removing empty folders',len(folders),unit='folders')
+            for folder in folders:
+                if activity: activity.item(folder)
+                skipped=False
                 try:
                     source_boundary(folder,root)
                     if folder==root: continue
@@ -1161,11 +1363,14 @@ def apply_cleanup(plan,selected,remove_empty=True,report=lambda text:None,journa
                     rec={'source':str(folder),'target':str(folder),'mode':'rmdir','event':'intent','root':str(root)}
                     record(rec); folder.rmdir(); record({**rec,'event':'complete'}); result['folders']+=1
                 except (OSError,ValueError) as exc:
+                    skipped=True
                     result['skipped'].append(str(folder)+': '+str(exc))
+                finally:
+                    if activity: activity.advance(skipped)
         return result,journal
 
 
-def move_reject_file(source, target, checksum):
+def move_reject_file(source, target, checksum, activity=None):
     """Keep the source until a cross-volume copy has been verified."""
     try:
         move_no_replace(source, target)
@@ -1180,10 +1385,11 @@ def move_reject_file(source, target, checksum):
         with target.open('xb') as out:
             created = True
             with source.open('rb') as inp:
-                shutil.copyfileobj(inp, out, 4194304)
+                if activity: activity.item(source.name, 'Copying to reject folder', before.st_size)
+                shutil.copyfileobj(inp, TransferWriter(out, activity) if activity else out, 4194304)
             out.flush()
             os.fsync(out.fileno())
-        if digest(target) != checksum:
+        if digest(target, activity, 'Verifying copy') != checksum:
             raise OSError('Copy verification failed')
         shutil.copystat(source, target)
         after = source.stat()
@@ -1196,11 +1402,12 @@ def move_reject_file(source, target, checksum):
         raise
 
 
-def dispose_rejects(items, source_root, reject_root, recycle, journal=None):
+def dispose_rejects(items, source_root, reject_root, recycle, journal=None, *, skip_move_checksums=False, activity=None):
     """Apply the confirmed paths. Return results without changing the rows on this thread."""
     history = History()
     results = []
     for media, source, target in items:
+        if activity: activity.item(source.name, 'Moving reject' if target else 'Sending to Recycle Bin')
         try:
             source_boundary(source, source_root)
             stat = source.stat()
@@ -1218,10 +1425,6 @@ def dispose_rejects(items, source_root, reject_root, recycle, journal=None):
                 source_boundary(target, reject_root)
                 if target.exists():
                     raise FileExistsError('Reject destination already exists')
-                checksum = digest(source)
-                stat = source.stat()
-                if (stat.st_size, stat.st_mtime_ns) != media.signature:
-                    raise ValueError('File changed during verification')
                 target.parent.mkdir(parents=True, exist_ok=True)
                 source_boundary(source, source_root)
                 source_boundary(target, reject_root)
@@ -1230,14 +1433,10 @@ def dispose_rejects(items, source_root, reject_root, recycle, journal=None):
                     journal.touch(exist_ok=False)
                 record = {
                     'source': str(source), 'target': str(target), 'mode': 'reject',
-                    'root': str(source_root), 'reject_root': str(reject_root), 'sha256': checksum,
+                    'root': str(source_root), 'reject_root': str(reject_root),
                 }
                 with journal.open('a', encoding='utf-8') as log:
-                    log.write(json.dumps({**record, 'event': 'intent'}) + '\n')
-                    log.flush()
-                    os.fsync(log.fileno())
-                    move_reject_file(source, target, checksum)
-                    write_record(log, {**record, 'event': 'complete'})
+                    recorded_move(log, source, target, record, stat, skip_move_checksums, activity)
         except (OSError, ValueError) as exc:
             results.append((media, target, str(exc)))
             continue
@@ -1252,7 +1451,7 @@ def dispose_rejects(items, source_root, reject_root, recycle, journal=None):
     return results, journal
 
 
-def sort_and_finish(items,library,source,mode='copy',options=None,auto_cleanup=False,report=lambda text:None):
+def sort_and_finish(items,library,source,mode='copy',options=None,auto_cleanup=False,report=lambda text:None,*,skip_move_checksums=False,journal=None,checkpoint=None,paused=lambda:False,cleanup_marker=None,activity=None):
     """Sort and then clean only directories whose media successfully completed this run."""
     options=options or SortOptions(); items=list(items)
     root=Path(source).resolve(); output=Path(library).resolve()
@@ -1261,13 +1460,21 @@ def sort_and_finish(items,library,source,mode='copy',options=None,auto_cleanup=F
     plan=None; warnings=[]
     if auto_cleanup:
         excluded=[output] if output!=root else [root/'Movies',root/'TV Shows']
-        try: plan=plan_cleanup(root,excluded)
+        try: plan=plan_cleanup(root,excluded,activity)
         except (OSError,ValueError) as exc: warnings.append('Cleanup preview failed: '+str(exc))
-    DATA.mkdir(parents=True,exist_ok=True); journal=DATA/f'run-{time.time_ns()}.jsonl'
-    journal.touch(exist_ok=False)
-    count,_=organize(items,library,report,mode,options,journal=journal)
+    if journal is None:
+        DATA.mkdir(parents=True,exist_ok=True)
+        journal=DATA/f'run-{time.time_ns()}.jsonl'
+        journal.touch(exist_ok=False)
+    if activity:
+        done = sum(m.status!='Ready' for m in items)
+        activity.phase('Moving files' if mode=='move' else 'Copying files',len(items),done,
+                       skipped=sum(m.status.startswith('Skipped:') for m in items))
+    count,_=organize(items,library,report,mode,options,journal=journal,skip_move_checksums=skip_move_checksums,
+                     checkpoint=checkpoint,paused=paused,activity=activity)
     cleanup={'files':0,'folders':0,'skipped':[]}
-    if plan is not None:
+    if plan is not None and not paused():
+        if cleanup_marker: cleanup_marker('cleanup-start')
         successful={original[id(m)] for m in items if m.status in {'Copied','Moved','Already organized'}}
         failed={original[id(m)].parent for m in items if m.status not in {'Copied','Moved','Already organized'}}
         for m in items:
@@ -1285,15 +1492,26 @@ def sort_and_finish(items,library,source,mode='copy',options=None,auto_cleanup=F
             scoped.add(folder)
             scoped.update(p for p in folder.parents if p.is_relative_to(root))
         limited=CleanupPlan(root,[i for i in plan.files if i.path in selected],{p:tuple(e for e in v if e.exists() or e.is_symlink()) for p,v in plan.contents.items() if p in scoped})
-        try: cleanup,_=apply_cleanup(limited,selected,True,report,journal=journal)
+        try: cleanup,_=apply_cleanup(limited,selected,True,report,journal=journal,skip_move_checksums=skip_move_checksums,activity=activity)
         except (OSError,ValueError) as exc: warnings.append('Cleanup failed: '+str(exc))
+        if cleanup_marker: cleanup_marker('cleanup-end')
     return {'sorted':count,'cleanup':cleanup,'warnings':warnings},journal
 
 UNRESOLVED_STATUSES={'No match','Choose match','Episode needs review','Connect TMDb','Not identified'}
 def unresolved_media(items):
     return [m for m in items if not m.chosen and (m.status in UNRESOLVED_STATUSES or m.status.startswith(('Lookup failed','Unsupported')))]
 
-def build_manual_entry(media, title, year, kind, season=None, episode=None):
+def reviewed_end(media, kind, season, episode, episode_end):
+    if kind!='TV': return None
+    if episode_end is None and (season,episode)==(media.season,media.episode):
+        episode_end=media.episode_end
+    if not episode_end or episode_end==episode: return None
+    if not episode or not episode<episode_end<=999 or episode_end-episode>=100:
+        raise ValueError('Enter a last episode after the first, within the same season.')
+    return episode_end
+
+
+def build_manual_entry(media, title, year, kind, season=None, episode=None, episode_end=None):
     """Build a local entry for the same naming rules as a database match."""
     if media.status.startswith('Unsupported'):
         raise ValueError('Correct the unsupported filename and scan again')
@@ -1308,10 +1526,11 @@ def build_manual_entry(media, title, year, kind, season=None, episode=None):
         raise ValueError('Enter a season from 0 to 99 and an episode from 1 to 999.')
     return replace(media, query=title, year=year,
                    season=season if kind == 'TV' else None, episode=episode if kind == 'TV' else None,
+                   episode_end=reviewed_end(media,kind,season,episode,episode_end),
                    chosen={'title': title, 'year': year, 'provider': 'Manual'})
 
 
-def resolve_manually(m,candidate,query,year,season=None,episode=None,kind=None):
+def resolve_manually(m,candidate,query,year,season=None,episode=None,kind=None,episode_end=None):
     """Persist a reviewed wizard choice, including corrected episode numbering."""
     if m.status.startswith('Unsupported'): raise ValueError('Correct the unsupported filename and scan again')
     kind=kind or m.kind
@@ -1322,13 +1541,14 @@ def resolve_manually(m,candidate,query,year,season=None,episode=None,kind=None):
     if (stat.st_size,stat.st_mtime_ns)!=m.signature: raise ValueError('File changed; scan again before matching')
     decision = replace(
         m, query=query.strip(), year=year.strip(), season=season if kind == 'TV' else None,
-        episode=episode if kind == 'TV' else None, chosen=dict(candidate), candidates=[dict(candidate)],
+        episode=episode if kind == 'TV' else None, episode_end=reviewed_end(m,kind,season,episode,episode_end),
+        chosen=dict(candidate), candidates=[dict(candidate)],
         status='Ready', cached=False,
         runtime_check={} if candidate.get('provider') == 'Manual' else m.runtime_check,
     )
     if not History().save(decision):
         raise ValueError('File changed; scan again before matching')
-    for field in ('query', 'year', 'season', 'episode', 'chosen', 'candidates', 'status', 'cached', 'runtime_check'):
+    for field in ('query', 'year', 'season', 'episode', 'episode_end', 'chosen', 'candidates', 'status', 'cached', 'runtime_check'):
         setattr(m, field, getattr(decision, field))
 
 

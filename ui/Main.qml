@@ -183,6 +183,16 @@ ApplicationWindow {
                 StepButton { text: "Organize"; page: 2; Layout.preferredWidth: 136; enabled: !s.busy || current; onClicked: if (!current) window.openOrganize() }
                 Item { Layout.fillWidth: true }
                 ActionButton {
+                    objectName: "connectionsButton"
+                    text: "Connections"; enabled: !s.busy
+                    onClicked: connectionPanel.open()
+                }
+                ActionButton {
+                    objectName: "libraryCheckButton"
+                    text: "Check Jellyfin"; enabled: !s.busy
+                    onClicked: libraryPanel.open()
+                }
+                ActionButton {
                     objectName: "settingsButton"
                     text: "Settings"; enabled: !s.busy
                     onClicked: {
@@ -195,7 +205,8 @@ ApplicationWindow {
             }
         }
         ColumnLayout {
-            Layout.fillWidth: true; Layout.fillHeight: true; Layout.margins: 24; spacing: 14
+            Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0; Layout.margins: 24; spacing: 14
+            clip: true
             RowLayout {
                 Layout.fillWidth: true
                 ColumnLayout {
@@ -219,6 +230,13 @@ ApplicationWindow {
                     visible: window.step === 1 && s.savedSource === s.source && !!s.savedSource
                     enabled: !s.busy
                     onClicked: controller.resumeProgress()
+                }
+                ActionButton {
+                    objectName: "compareDuplicatesButton"
+                    visible: window.step === 1 && s.duplicateCount > 0
+                    text: "Duplicates (" + s.duplicateCount + ")"
+                    enabled: !s.busy
+                    onClicked: duplicatesPanel.open()
                 }
                 ActionButton { text: "Scan again"; visible: window.step === 1; enabled: !s.busy && !!s.source; onClicked: controller.scan() }
                 ActionButton {
@@ -246,9 +264,17 @@ ApplicationWindow {
                     text: s.lastSort; color: window.ink
                 }
             }
+            RowLayout {
+                visible: !!s.activeSort && !s.busy
+                Layout.fillWidth: true
+                Description { text: "Saved sort · " + s.activeSort }
+                ActionButton { text: "Discard plan"; onClicked: controller.discardSort() }
+                ActionButton { objectName: "resumeSortButton"; text: "Resume sort"; primary: true; onClicked: controller.resumeSort() }
+            }
             StackLayout {
                 currentIndex: window.step
-                Layout.fillWidth: true; Layout.fillHeight: true
+                Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0
+                clip: true
 
                 ColumnLayout {
                     spacing: 14
@@ -269,6 +295,7 @@ ApplicationWindow {
                                     text: s.source
                                     placeholderText: "Path to your movies or TV episodes"
                                     Accessible.name: "Source folder"
+                                    Accessible.description: sourceError.text
                                     onEditingFinished: if (text.trim() !== s.source) controller.setPath("source", text.trim())
                                     onAccepted: window.beginScan()
                                 }
@@ -276,7 +303,14 @@ ApplicationWindow {
                             }
                             RowLayout {
                                 Layout.fillWidth: true
-                                Item { Layout.fillWidth: true }
+                                Description {
+                                    id: sourceError
+                                    objectName: "sourceError"
+                                    text: sourceField.text.trim() === s.source ? s.sourceError : ""
+                                    visible: !!text
+                                    color: Theme.danger
+                                }
+                                Item { Layout.fillWidth: true; visible: !sourceError.visible }
                                 ActionButton {
                                     objectName: "scanButton"
                                     text: "Scan files"; primary: true
@@ -328,6 +362,7 @@ ApplicationWindow {
 
                 ScrollView {
                     id: organizeScroll
+                    Layout.minimumHeight: 0
                     clip: true
                     contentWidth: availableWidth
                     rightPadding: 12
@@ -377,8 +412,11 @@ ApplicationWindow {
                                         ActionButton { text: "Browse"; enabled: !s.busy; onClicked: controller.pickFolder("destination") }
                                     }
                                     Description {
-                                        text: s.inPlace ? "Files move into Movies or TV Shows under " + (s.source || "the source folder") + "."
-                                                        : "Sortrr creates Movies and TV Shows subfolders here and keeps the original media files."
+                                        text: s.directLibrary
+                                            ? (s.inPlace ? "Titles move directly into the source folder."
+                                                         : "Titles are copied directly into the destination. Originals stay in place.")
+                                            : (s.inPlace ? "Files move into Movies or TV Shows under " + (s.source || "the source folder") + "."
+                                                         : "Sortrr creates Movies and TV Shows subfolders here and keeps the original media files.")
                                     }
                                 }
                             }
@@ -407,7 +445,7 @@ ApplicationWindow {
                                     }
                                     Label {
                                         Layout.fillWidth: true
-                                        text: controller.layoutExamples(s.movieLayout, s.showLayout, s.idStyle, s.autoRename).join("\n")
+                                        text: controller.layoutExamples(s.movieLayout, s.showLayout, s.idStyle, s.autoRename, s.directLibrary).join("\n")
                                         textFormat: Text.PlainText; wrapMode: Text.WrapAnywhere
                                         font.pixelSize: 12; color: window.muted
                                     }
@@ -559,22 +597,35 @@ ApplicationWindow {
         }
 
         Rectangle {
-            Layout.fillWidth: true; implicitHeight: 66; color: Theme.surface
+            Layout.fillWidth: true; implicitHeight: activityPanel.visible ? 98 : 66; color: Theme.surface
             Rectangle { width: parent.width; height: 1; color: window.line }
             RowLayout {
                 anchors.fill: parent; anchors.leftMargin: 24; anchors.rightMargin: 24; spacing: 10
-                BusyIndicator { running: s.busy; visible: running; Layout.preferredWidth: 25; Layout.preferredHeight: 25 }
+                TaskProgress {
+                    id: activityPanel
+                    objectName: "mainOperationProgress"
+                    Layout.fillWidth: true
+                }
+                BusyIndicator { running: controller.motionEnabled && s.busy && !activityPanel.visible; visible: running; Layout.preferredWidth: 25; Layout.preferredHeight: 25 }
                 Label {
-                    text: window.step === 2 && s.lastSort === s.status ? "" : s.status; textFormat: Text.PlainText; color: window.muted
+                    visible: !activityPanel.visible
+                    text: window.step === 0 && s.sourceError ? "Choose a different folder or correct the path."
+                        : window.step === 2 && s.lastSort === s.status ? "" : s.status; textFormat: Text.PlainText; color: window.muted
                     Layout.fillWidth: true; elide: Text.ElideRight
                     HoverHandler { id: statusHover }
                     ToolTip.visible: statusHover.hovered && truncated
                     ToolTip.text: text
                 }
                 ActionButton {
+                    objectName: "pauseSortButton"
+                    visible: s.sortRunning; enabled: !s.pausing
+                    text: s.pausing ? "Pausing after this file…" : "Pause sort"
+                    onClicked: controller.pauseSort()
+                }
+                ActionButton {
                     objectName: "saveProgressButton"
                     text: "Save progress"
-                    visible: window.step > 0 && window.hasScanned
+                    visible: !s.busy && window.step > 0 && window.hasScanned
                     enabled: !s.busy && s.total > 0
                     onClicked: {
                         if (window.step === 2)
@@ -584,11 +635,11 @@ ApplicationWindow {
                 }
                 ActionButton {
                     objectName: "continueButton"
-                    text: "Continue to organize"; primary: true; visible: window.step === 1
+                    text: "Continue to organize"; primary: true; visible: !s.busy && window.step === 1
                     enabled: !s.busy && (s.ready > 0 || s.rejected > 0); onClicked: window.openOrganize()
                 }
                 ActionButton {
-                    text: "Back to review"; visible: window.step === 2 && window.hasScanned
+                    text: "Back to review"; visible: !s.busy && window.step === 2 && window.hasScanned
                     enabled: !s.busy; onClicked: window.step = 1
                 }
                 ActionButton {
@@ -600,8 +651,8 @@ ApplicationWindow {
                         const label = "Preview " + window.planCount + (window.planCount === 1 ? " file" : " files")
                         return window.hiddenReadyCount > 0 ? label + " (" + window.hiddenReadyCount + " hidden)" : label
                     }
-                    primary: true; visible: window.step === 2
-                    enabled: !s.busy && window.planCount > 0
+                    primary: true; visible: !s.busy && window.step === 2 && !s.activeSort
+                    enabled: !s.busy && !s.activeSort && window.planCount > 0
                         && (!window.scopeCount || s.inPlace || !!destinationField.text.trim())
                         && (!window.rejectCount || window.rejectMode !== "folder" || !!rejectFolderField.text.trim())
                     onClicked: {
@@ -635,9 +686,16 @@ ApplicationWindow {
                 SmallLabel { text: "Database IDs" }
                 SelectBox { model: controller.idStyles; textRole: "label"; valueRole: "value"; currentIndex: window.indexOfOption(model,s.idStyle); Layout.fillWidth: true; onActivated: controller.setLayouts(s.movieLayout,s.showLayout,currentValue) }
             }
+            ChoiceCheck {
+                objectName: "directLibraryOption"
+                text: "Use the library root directly"
+                checked: s.directLibrary; enabled: !s.busy
+                onToggled: controller.setDirectLibrary(checked)
+            }
+            Description { text: "Place titles directly in the destination without adding Movies or TV Shows folders." }
             SmallLabel { text: "Example paths" }
             Label {
-                text: controller.layoutExamples(s.movieLayout,s.showLayout,s.idStyle,s.autoRename).join("\n")
+                text: controller.layoutExamples(s.movieLayout,s.showLayout,s.idStyle,s.autoRename,s.directLibrary).join("\n")
                 color: window.ink; Layout.fillWidth: true; wrapMode: Text.WrapAnywhere; font.pixelSize: 12
             }
             RowLayout {
@@ -677,6 +735,9 @@ ApplicationWindow {
             }
         }
     }
+    ConnectionsPage { id: connectionPanel; parent: Overlay.overlay }
+    LibraryCheck { id: libraryPanel; parent: Overlay.overlay }
+    DuplicateReview { id: duplicatesPanel; parent: Overlay.overlay }
     RelatedMedia {
         id: relatedPanel
         parent: Overlay.overlay
@@ -691,6 +752,48 @@ ApplicationWindow {
         resultText: /^(Reverted |Restored |Restore stopped)/.test(s.status) ? s.status : ""
     }
     Sheet {
+        id: pathDialog
+        objectName: "pathDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(650, parent.width - 40)
+        modal: true
+        title: "Full destination path"
+        padding: 20
+        property string path: ""
+        onOpened: copyPathButton.forceActiveFocus()
+        contentItem: ColumnLayout {
+            spacing: 12
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(240, fullPath.implicitHeight)
+                contentWidth: availableWidth
+                TextArea {
+                    id: fullPath
+                    objectName: "fullPath"
+                    readOnly: true
+                    selectByMouse: true
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    text: pathDialog.path
+                    color: Theme.ink
+                    Accessible.name: "Destination path"
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                ActionButton {
+                    id: copyPathButton
+                    objectName: "copyPathButton"
+                    text: "Copy path"
+                    onClicked: controller.copyPath(pathDialog.path)
+                }
+                ActionButton { text: "Close"; onClicked: pathDialog.close() }
+            }
+        }
+    }
+    Sheet {
         id: confirmation
         objectName: "confirmDialog"
         parent: Overlay.overlay; anchors.centerIn: parent
@@ -700,21 +803,21 @@ ApplicationWindow {
         onOpened: removeEmpty.checked = false
         contentItem: ColumnLayout {
             spacing: 9
-            Description { text: operation.text || "" }
+            Description { text: operation.text || ""; maximumLineCount: 5; elide: Text.ElideRight }
             SmallLabel {
-                visible: operation.action === "sort"
+                visible: operation.action === "sort" && !s.activeSort
                 text: "Source file and planned destination"
             }
             ListView {
                 id: confirmationRows
-                Layout.fillWidth: true; Layout.preferredHeight: Math.min(325, count * 57)
+                Layout.fillWidth: true; Layout.preferredHeight: Math.min(325, count * (operation.action === "repair-path" ? 106 : 57))
                 visible: count > 0; clip: true; model: operation.rows || []
                 ScrollBar.vertical: ScrollBar {}
                 delegate: Rectangle {
                     id: confirmRow
                     required property var modelData
                     required property int index
-                    width: confirmationRows.width - 12; height: 57
+                    width: confirmationRows.width - 12; height: operation.action === "repair-path" ? 106 : 57
                     color: index % 2 ? Theme.surface : Theme.field; radius: 5
                     RowLayout {
                         anchors.fill: parent; anchors.margins: 6
@@ -733,10 +836,21 @@ ApplicationWindow {
                             Label { text: confirmRow.modelData.label; textFormat: Text.PlainText; elide: Text.ElideMiddle; Layout.fillWidth: true; color: window.ink; font.weight: Font.DemiBold }
                             Label {
                                 text: confirmRow.modelData.detail; textFormat: Text.PlainText
+                                wrapMode: operation.action === "repair-path" ? Text.Wrap : Text.NoWrap
                                 elide: Text.ElideMiddle; Layout.fillWidth: true; color: window.muted; font.pixelSize: 12
                                 HoverHandler { id: pathHover }
                                 ToolTip.visible: pathHover.hovered && truncated
                                 ToolTip.text: text
+                            }
+                        }
+                        ActionButton {
+                            objectName: "fullPathButton" + confirmRow.index
+                            visible: operation.action === "sort" && !!confirmRow.modelData.detail
+                            text: "Full path"
+                            Accessible.name: "Full path for " + confirmRow.modelData.label
+                            onClicked: {
+                                pathDialog.path = confirmRow.modelData.detail
+                                pathDialog.open()
                             }
                         }
                     }
@@ -748,7 +862,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Item { Layout.fillWidth: true }
                 ActionButton {
-                    text: "Save progress"; visible: operation.action === "sort"
+                    text: "Save progress"; visible: operation.action === "sort" && !s.activeSort
                     onClicked: if (controller.saveProgress("organize", window.scope, window.rejectMode)) confirmation.close()
                 }
                 ActionButton { text: "Cancel"; onClicked: confirmation.close() }

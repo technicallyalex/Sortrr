@@ -13,6 +13,7 @@ QtObject {
     readonly property color quiet: dark ? "#9daac6" : "#65738d"
     readonly property color line: dark ? "#343e57" : "#dbe2ef"
     readonly property color accent: dark ? "#515ad6" : "#424bcc"
+    readonly property color progressFill: dark ? '#8490ff' : accent
     readonly property color accentHover: dark ? "#565fde" : "#373fb6"
     readonly property color accentDown: dark ? "#454dc1" : "#30369c"
     readonly property color accentSoft: dark ? "#2c3561" : "#e9ecff"
